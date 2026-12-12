@@ -42,9 +42,14 @@ compose.desktop {
     application {
         mainClass = "com.andropc.desktop.MainKt"
         nativeDistributions {
-            targetFormats(TargetFormat.Exe, TargetFormat.AppImage)
+            targetFormats(TargetFormat.AppImage)
             packageName = "AndroPC"
-            packageVersion = providers.gradleProperty("appVersion").getOrElse("0.1.0")
+            val rawVer = providers.gradleProperty("appVersion").getOrElse("0.1.0")
+            val parts = rawVer.split('.').map { it.toIntOrNull() ?: 0 }
+            // jpackage app-image / Windows PE version accepts 1+.x.y cleanly even when release tag is 0.0.x
+            packageVersion = if ((parts.getOrElse(0) { 0 }) < 1) {
+                "1.${parts.getOrElse(1) { 0 }}.${parts.getOrElse(2) { 3 }}"
+            } else rawVer
             description = "AndroPC - Encrypted Wi-Fi File Transfer"
             vendor = "Shashidhar Reddy"
             copyright = "Copyright 2026 Shashidhar Reddy (Apache 2.0)"
