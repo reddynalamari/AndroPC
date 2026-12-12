@@ -1,5 +1,8 @@
 package com.andropc
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.WindowManager
@@ -24,12 +27,15 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,11 +59,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.andropc.data.SecurityUtils
 import com.andropc.service.TransferService
 import com.andropc.ui.AndroPCTheme
 import com.andropc.ui.DevicesScreen
@@ -204,6 +213,23 @@ private fun MainShell() {
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = {
+                        disc.scanNow()
+                        selected?.let { dev ->
+                            scope.launch {
+                                val target = if (live != null) dev.copy(lastIp = live.ip, lastPort = live.port) else dev
+                                val ok = engine.pingDevice(target)
+                                if (!ok && live != null) disc.removePeer(dev.deviceId)
+                                Toast.makeText(
+                                    ctx,
+                                    if (ok) "${dev.deviceName} connected" else "${dev.deviceName} offline",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Refresh, "Refresh")
+                    }
                     IconButton(onClick = { showScanner = true }) {
                         Icon(Icons.Rounded.QrCodeScanner, "Scan PC QR")
                     }
@@ -293,6 +319,72 @@ private fun MainShell() {
             },
             dismissButton = {
                 TextButton(onClick = { connectionError = null }) { Text("Close") }
+            },
+        )
+    }
+
+    // In-app popup for incoming file offers (works on any tab)
+    engine.pendingOffers.firstOrNull()?.let { offer ->
+        AlertDialog(
+            onDismissRequest = { engine.respondToOffer(offer.transferId, accept = false) },
+            title = { Text("Incoming from ${offer.peer.deviceName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "${offer.fileCount} file(s) · ${SecurityUtils.formatBytes(offer.totalBytes)}",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        offer.firstFileName,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { engine.respondToOffer(offer.transferId, accept = true, alwaysAutoAccept = true) }) {
+                        Text("Always Accept")
+                    }
+                    Button(
+                        onClick = { engine.respondToOffer(offer.transferId, accept = true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusGreen, contentColor = Color.Black),
+                    ) { Text("Accept", fontWeight = FontWeight.Bold) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { engine.respondToOffer(offer.transferId, accept = false) }) {
+                    Text("Decline")
+                }
+            },
+        )
+    }
+
+    // In-app popup for received clipboard text
+    engine.latestClipboardBanner?.let { (fromName, clipText) ->
+        AlertDialog(
+            onDismissRequest = { engine.dismissClipboardBanner() },
+            title = { Text("Text from $fromName") },
+            text = {
+                Text(
+                    clipText.take(600),
+                    fontSize = 13.sp,
+                    maxLines = 10,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("AndroPC", clipText))
+                    Toast.makeText(ctx, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                    engine.dismissClipboardBanner()
+                }) { Text("Copy") }
+            },
+            dismissButton = {
+                TextButton(onClick = { engine.dismissClipboardBanner() }) { Text("Close") }
             },
         )
     }

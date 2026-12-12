@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,37 +72,14 @@ fun InboxScreen() {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Pending incoming approval banners
-        items(engine.pendingOffers, key = { it.transferId }) { offer ->
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .border(2.dp, StatusOrange, RoundedCornerShape(18.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Incoming from ${offer.peer.deviceName}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(
-                    "${offer.fileCount} file(s) · ${SecurityUtils.formatBytes(offer.totalBytes)} (${offer.firstFileName})",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { offer.respond(true) },
-                        colors = ButtonDefaults.buttonColors(containerColor = StatusGreen, contentColor = Color.Black),
-                    ) { Text("Accept") }
-                    OutlinedButton(onClick = { offer.respond(false) }) { Text("Decline") }
-                }
-            }
-        }
-
         // Active transfer progress if any
         engine.activeProgress?.let { prog ->
             item {
-                TransferProgressCard(prog, onCancel = { engine.cancelTransfer(prog.transferId) })
+                TransferProgressCard(
+                    p = prog,
+                    onCancel = { engine.cancelTransfer(prog.transferId) },
+                    onDismiss = { engine.dismissProgress() },
+                )
             }
         }
 
@@ -165,7 +143,7 @@ fun InboxScreen() {
                 }
             }
         } else {
-            items(store.history, key = { it.entryId }) { item ->
+            itemsIndexed(store.history, key = { idx, h -> "hist_${idx}_${h.entryId}" }) { _, item ->
                 Row(
                     Modifier
                         .fillMaxWidth()

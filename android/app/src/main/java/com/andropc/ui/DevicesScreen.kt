@@ -229,7 +229,7 @@ fun DevicesScreen(onOpenScanner: () -> Unit) {
                 ScanningPlaceholderCard()
             }
         } else {
-            items(disc.peers, key = { it.deviceId }) { peer ->
+            items(disc.peers, key = { "peer_${it.deviceId}" }) { peer ->
                 val isPaired = store.getDevice(peer.deviceId) != null
                 PeerCard(peer = peer, isPaired = isPaired, busy = pairingBusy) {
                     pairingBusy = true
@@ -277,7 +277,7 @@ fun DevicesScreen(onOpenScanner: () -> Unit) {
                 }
             }
         } else {
-            items(store.devices, key = { it.deviceId }) { dev ->
+            items(store.devices, key = { "trusted_${it.deviceId}" }) { dev ->
                 TrustedDeviceCard(
                     dev = dev,
                     localCert = engine.identity.certSha256,

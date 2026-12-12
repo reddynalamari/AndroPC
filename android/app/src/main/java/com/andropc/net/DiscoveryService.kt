@@ -59,12 +59,13 @@ class DiscoveryService(
 
     fun stop() {
         running.set(false)
+        Thread({ sendBeaconOnce(bye = true) }, "andropc-disc-bye").apply { isDaemon = true; start() }
         runCatching { multicastLock?.release() }
         multicastLock = null
     }
 
     fun scanNow() {
-        Thread({ sendBeaconOnce() }, "andropc-disc-poke").apply { isDaemon = true; start() }
+        Thread({ sendBeaconOnce(bye = false) }, "andropc-disc-poke").apply { isDaemon = true; start() }
     }
 
     fun localIpv4Addresses(): List<String> {
@@ -90,7 +91,7 @@ class DiscoveryService(
         }
     }
 
-    private fun sendBeaconOnce() {
+    private fun sendBeaconOnce(bye: Boolean = false) {
         val json = JSONObject().apply {
             put("proto", "andropc")
             put("v", ProtocolConstants.PROTOCOL_VERSION)
@@ -100,6 +101,7 @@ class DiscoveryService(
             put("port", getPort())
             put("cert", identity.certSha256)
             put("pair", isPairingOpen())
+            if (bye) put("bye", true)
         }.toString().toByteArray(StandardCharsets.UTF_8)
 
         runCatching {
@@ -130,9 +132,9 @@ class DiscoveryService(
 
     private fun beaconLoop() {
         while (running.get()) {
-            sendBeaconOnce()
+            sendBeaconOnce(bye = false)
             try {
-                Thread.sleep(2000L)
+                Thread.sleep(1500L)
             } catch (_: InterruptedException) {
                 break
             }
@@ -144,7 +146,7 @@ class DiscoveryService(
             val sock = MulticastSocket(null)
             sock.reuseAddress = true
             sock.bind(InetSocketAddress(ProtocolConstants.DISCOVERY_PORT))
-            sock.soTimeout = 1500
+            sock.soTimeout = 1000
             runCatching {
                 sock.joinGroup(InetAddress.getByName(ProtocolConstants.DISCOVERY_MULTICAST))
             }
@@ -157,6 +159,7 @@ class DiscoveryService(
                         val raw = String(pkt.data, pkt.offset, pkt.length, StandardCharsets.UTF_8)
                         val senderIp = pkt.address?.hostAddress ?: continue
                         handlePacket(raw, senderIp)
+                        pruneStale()
                     } catch (_: SocketTimeoutException) {
                         pruneStale()
                     }
@@ -171,6 +174,10 @@ class DiscoveryService(
         if (o.optInt("v", -1) != ProtocolConstants.PROTOCOL_VERSION) return
         val id = o.optString("id", "")
         if (id.isEmpty() || id == identity.deviceId) return
+        if (o.optBoolean("bye", false)) {
+            if (peerMap.remove(id) != null) publishPeers()
+            return
+        }
         val port = o.optInt("port", -1)
         val cert = o.optString("cert", "").lowercase()
         if (port !in 1024..65535 || cert.length != 64) return
@@ -189,12 +196,16 @@ class DiscoveryService(
         publishPeers()
     }
 
+    fun removePeer(deviceId: String) {
+        if (peerMap.remove(deviceId) != null) publishPeers()
+    }
+
     private fun pruneStale() {
         val now = System.currentTimeMillis()
         var changed = false
         val it = peerMap.entries.iterator()
         while (it.hasNext()) {
-            if (now - it.next().value.lastSeenMs > 10_000L) {
+            if (now - it.next().value.lastSeenMs > 5_500L) {
                 it.remove()
                 changed = true
             }
@@ -204,8 +215,13 @@ class DiscoveryService(
 
     private fun publishPeers() {
         val now = System.currentTimeMillis()
-        peers = peerMap.values
-            .filter { now - it.lastSeenMs <= 10_000L }
+        val next = peerMap.values
+            .filter { now - it.lastSeenMs <= 5_500L }
             .sortedBy { it.deviceName.lowercase() }
+        if (next.map { Triple(it.deviceId, it.ip, it.pairingOpen) } !=
+            peers.map { Triple(it.deviceId, it.ip, it.pairingOpen) }
+        ) {
+            peers = next
+        }
     }
 }

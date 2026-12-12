@@ -1,7 +1,7 @@
 name: Release
 
-# Every push to main/master that changes app code builds a signed Android APK and a standalone
-# Windows x64 EXE, generates SHA256SUMS.txt, and publishes a GitHub Release with an auto-incremented version.
+# Every push to main/master that changes app code builds a signed Android APK and a native
+# Windows Compose Desktop EXE, generates SHA256SUMS.txt, and publishes a GitHub Release.
 on:
   push:
     branches: [main, master]
@@ -125,41 +125,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.version.outputs.target_sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        working-directory: windows
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pytest
 
       - name: Embed release version
-        working-directory: windows
+        working-directory: desktop
         env:
           REL_VERSION: ${{ needs.version.outputs.version }}
         run: python scripts/set_version.py
 
-      - name: Run security & protocol tests
-        working-directory: windows
+      - name: Test & build Windows EXE
+        working-directory: desktop
         env:
-          PYTHONPATH: ${{ github.workspace }}/windows
-        run: python -m pytest tests -v
-
-      - name: Build Windows EXE
-        working-directory: windows
-        env:
-          PYTHONPATH: ${{ github.workspace }}/windows
+          REL_VERSION: ${{ needs.version.outputs.version }}
+          EXE_NAME: AndroPC-v${{ needs.version.outputs.version }}-win64.exe
         run: |
-          python -c "from pathlib import Path; from andropc.icons import ensure_app_assets; ensure_app_assets(Path('assets'))"
-          pyinstaller --noconfirm --clean andropc.spec
-          New-Item -ItemType Directory -Force out-exe | Out-Null
-          Copy-Item "dist/AndroPC-win64.exe" "out-exe/AndroPC-v${{ needs.version.outputs.version }}-win64.exe"
+          .\gradlew.bat test createDistributable --stacktrace -PappVersion=${{ needs.version.outputs.version }}
+          python scripts/package_win_exe.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-exe
-          path: windows/out-exe/*.exe
+          path: desktop/build/exe_out/*.exe
 
   publish:
     name: Publish GitHub Release
@@ -191,7 +184,7 @@ jobs:
         run: |
           v="v${{ needs.version.outputs.version }}"
           title="AndroPC $v"
-          notes="**Windows:** download **AndroPC-$v-win64.exe** and run it (if SmartScreen warns *Unknown publisher*, verify against **SHA256SUMS.txt** and click **More info → Run anyway**). Click **Fix Firewall** in the app if your phone cannot reach the PC.  \n**Android:** download **AndroPC-$v.apk** on Android 9+ and install it (allow *install unknown apps* when prompted).  \n**Verify:** check both files against **SHA256SUMS.txt**."
+          notes="**Windows:** download **AndroPC-$v-win64.exe** and install/run it (built with Kotlin + Jetpack Compose Desktop + bundled JVM runtime — if SmartScreen warns *Unknown publisher*, verify against **SHA256SUMS.txt** and click **More info → Run anyway**). Click **Fix Firewall** in the app if your phone cannot connect.  \n**Android:** download **AndroPC-$v.apk** on Android 9+ and install it (allow *install unknown apps* when prompted).  \n**Verify:** check both files against **SHA256SUMS.txt**."
           if [ -n "$ROLLBACK" ]; then
             title="$title (rollback to $ROLLBACK)"
             notes="Rollback build from **$ROLLBACK** published as a newer version so Android accepts it as an update.  \n\n$notes"

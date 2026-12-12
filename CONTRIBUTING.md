@@ -4,7 +4,7 @@ Thanks for helping improve AndroPC! For usage instructions, see [README.md](READ
 
 ## Project Structure
 
-- `windows/` — Windows desktop application (Python 3.12, CustomTkinter, `cryptography`, `qrcode`, PyInstaller)
+- `desktop/` — Windows desktop application (Kotlin, Jetpack Compose Desktop, Material 3, ZXing, `jpackage` / WiX `.exe`)
 - `android/` — Android application (Kotlin, Jetpack Compose, Material 3, CameraX, ZXing)
 - `.github/workflows/` — Automated CI (`ci.yml`) and dual-platform Release (`release.yml`)
 
@@ -12,18 +12,15 @@ Thanks for helping improve AndroPC! For usage instructions, see [README.md](READ
 
 ### Windows (`.exe`)
 
-Requires **Python 3.12**:
+Requires **JDK 17+** and **Python 3**:
 
 ```powershell
-cd windows
-pip install -r requirements.txt pyinstaller pytest
-$env:PYTHONPATH = "$PWD"
-python -m pytest tests -v
-python -c "from pathlib import Path; from andropc.icons import ensure_app_assets; ensure_app_assets(Path('assets'))"
-pyinstaller --noconfirm --clean andropc.spec
+cd desktop
+.\gradlew.bat test createDistributable
+python scripts/package_win_exe.py
 ```
 
-The standalone executable is written to `windows/dist/AndroPC-win64.exe`.
+The single Windows executable is written to `desktop/build/exe_out/`.
 
 ### Android (`.apk`)
 

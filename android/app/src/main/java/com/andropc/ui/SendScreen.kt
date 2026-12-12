@@ -26,20 +26,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,6 +86,8 @@ fun SendScreen(onOpenScanner: () -> Unit, onOpenDevices: () -> Unit) {
 
     var staged by remember { mutableStateOf<List<StagedAndroidItem>>(emptyList()) }
     var sending by remember { mutableStateOf(false) }
+    var showClipboardDialog by remember { mutableStateOf(false) }
+    var clipboardDraft by remember { mutableStateOf("") }
 
     val selectedDevice = store.getDevice(settings.selectedDeviceId) ?: store.devices.firstOrNull()
     val livePeer = selectedDevice?.let { dev -> disc.peers.firstOrNull { it.deviceId == dev.deviceId } }
@@ -166,6 +174,20 @@ fun SendScreen(onOpenScanner: () -> Unit, onOpenDevices: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                         )
                     }
+                    IconButton(onClick = {
+                        disc.scanNow()
+                        scope.launch {
+                            val ok = engine.pingDevice(targetDevice)
+                            if (!ok && livePeer != null) disc.removePeer(targetDevice.deviceId)
+                            Toast.makeText(
+                                ctx,
+                                if (ok) "${targetDevice.deviceName} is reachable" else "${targetDevice.deviceName} is offline",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Refresh, "Refresh connection")
+                    }
                     Icon(Icons.Rounded.VerifiedUser, null, tint = StatusGreen)
                 }
             }
@@ -212,9 +234,12 @@ fun SendScreen(onOpenScanner: () -> Unit, onOpenDevices: () -> Unit) {
                             return@PickerTile
                         }
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                        val clip = runCatching {
+                            cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                        }.getOrNull().orEmpty()
                         if (clip.isBlank()) {
-                            Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                            clipboardDraft = ""
+                            showClipboardDialog = true
                             return@PickerTile
                         }
                         scope.launch {
@@ -292,9 +317,54 @@ fun SendScreen(onOpenScanner: () -> Unit, onOpenDevices: () -> Unit) {
         // Active transfer card
         engine.activeProgress?.let { prog ->
             item {
-                TransferProgressCard(prog, onCancel = { engine.cancelTransfer(prog.transferId) })
+                LaunchedEffect(prog.transferId, prog.status) {
+                    if (prog.status == "completed" || prog.status == "cancelled") {
+                        kotlinx.coroutines.delay(7000L)
+                        if (engine.activeProgress?.transferId == prog.transferId &&
+                            engine.activeProgress?.status == prog.status
+                        ) {
+                            engine.dismissProgress()
+                        }
+                    }
+                }
+                TransferProgressCard(
+                    p = prog,
+                    onCancel = { engine.cancelTransfer(prog.transferId) },
+                    onDismiss = { engine.dismissProgress() },
+                )
             }
         }
+    }
+
+    if (showClipboardDialog && targetDevice != null) {
+        AlertDialog(
+            onDismissRequest = { showClipboardDialog = false },
+            title = { Text("Send Text to ${targetDevice.deviceName}") },
+            text = {
+                OutlinedTextField(
+                    value = clipboardDraft,
+                    onValueChange = { clipboardDraft = it },
+                    placeholder = { Text("Type or paste text / link…") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 5,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = clipboardDraft.isNotBlank(),
+                    onClick = {
+                        val txt = clipboardDraft
+                        showClipboardDialog = false
+                        scope.launch {
+                            runCatching { engine.sendClipboard(targetDevice, txt) }
+                                .onSuccess { Toast.makeText(ctx, "Sent to ${targetDevice.deviceName}", Toast.LENGTH_SHORT).show() }
+                                .onFailure { Toast.makeText(ctx, it.message ?: "Failed", Toast.LENGTH_LONG).show() }
+                        }
+                    },
+                ) { Text("Send") }
+            },
+            dismissButton = { TextButton(onClick = { showClipboardDialog = false }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -321,7 +391,11 @@ private fun PickerTile(
 }
 
 @Composable
-fun TransferProgressCard(p: TransferProgress, onCancel: () -> Unit) {
+fun TransferProgressCard(
+    p: TransferProgress,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit = {},
+) {
     val ratio = if (p.totalBytes > 0L) (p.bytesDone.toFloat() / p.totalBytes).coerceIn(0f, 1f)
     else if (p.status == "completed") 1f else 0f
     Column(
@@ -332,19 +406,31 @@ fun TransferProgressCard(p: TransferProgress, onCancel: () -> Unit) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             val dir = if (p.direction == "sending") "Sending to" else "Receiving from"
             Text(
                 "$dir ${p.peerName} · ${p.status.replace('_', ' ')}",
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 color = when (p.status) {
                     "completed" -> StatusGreen
                     "failed" -> StatusRed
                     else -> MaterialTheme.colorScheme.onSurface
                 },
+                modifier = Modifier.weight(1f).padding(end = 10.dp),
             )
             if (p.status == "active" || p.status == "pending_approval") {
-                OutlinedButton(onClick = onCancel) { Text("Cancel") }
+                OutlinedButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
+                    Text("Cancel", maxLines = 1, softWrap = false)
+                }
+            } else {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Close, "Dismiss")
+                }
             }
         }
         LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())

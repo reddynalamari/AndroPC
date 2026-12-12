@@ -103,7 +103,7 @@ fun SettingsScreen(
                         }
                     }) { Text("Save name") }
                 }
-                SettingRow("Ask before accepting files", "Prompt before saving incoming transfers from paired PCs.", s.askBeforeAccept) {
+                SettingRow("Ask before accepting new PCs", "Default policy for newly paired PCs. You can toggle Auto-accept per PC in Devices.", s.askBeforeAccept) {
                     s.askBeforeAccept = it
                 }
                 SettingRow("Auto-copy incoming text", "Automatically place received clipboard snippets onto your clipboard.", s.autoCopyClipboard) {

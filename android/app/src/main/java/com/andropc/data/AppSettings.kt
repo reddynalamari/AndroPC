@@ -62,8 +62,8 @@ class AppSettings(context: Context) {
     // Device & security
     var deviceName by StringPref("device_name", Build.MODEL.ifBlank { "Android Phone" })
     var selectedDeviceId by StringPref("selected_device_id", "")
-    var askBeforeAccept by BoolPref("ask_before_accept", true)
-    var autoCopyClipboard by BoolPref("auto_copy_clipboard", false)
+    var askBeforeAccept by BoolPref("ask_before_accept", false)
+    var autoCopyClipboard by BoolPref("auto_copy_clipboard", true)
 
     // Updates
     var updateAuto by BoolPref("update_auto", true)

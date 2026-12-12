@@ -1,14 +1,16 @@
 # Untracked local reference notes
 _notes/
 
-# Gradle & Android
+# Gradle & Android / Desktop
 .gradle/
 android/.gradle/
+desktop/.gradle/
 build/
 */build/
 */*/build/
 .kotlin/
 android/.kotlin/
+desktop/.kotlin/
 .idea/
 *.iml
 captures/
@@ -16,6 +18,7 @@ captures/
 .cxx/
 local.properties
 android/local.properties
+desktop/local.properties
 *.local
 .env
 *.apk

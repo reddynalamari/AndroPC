@@ -9,10 +9,12 @@ import com.andropc.data.AppSettings
 import com.andropc.data.TrustedStore
 import com.andropc.net.DiscoveryService
 import com.andropc.net.TransferEngine
+import com.andropc.service.OfferNotifier
 import com.andropc.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 class AndroPCApp : Application() {
@@ -41,9 +43,22 @@ class AndroPCApp : Application() {
             store = trustedStore,
             identity = identity,
             onClipboardReceived = { dev, text ->
-                if (settings.autoCopyClipboard) {
-                    appScope.launchClipboardCopy(dev.deviceName, text)
+                appScope.launch(Dispatchers.Main.immediate) {
+                    if (settings.autoCopyClipboard) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("From ${dev.deviceName}", text))
+                    }
+                    OfferNotifier.showClipboardReceived(this@AndroPCApp, dev.deviceName, text)
                 }
+            },
+            onTransferNotification = { p ->
+                OfferNotifier.showProgressNotification(this@AndroPCApp, p)
+            },
+            onIncomingOffer = { offer ->
+                OfferNotifier.showIncomingOffer(this@AndroPCApp, offer)
+            },
+            onOfferResolved = { tid ->
+                OfferNotifier.dismissOffer(this@AndroPCApp, tid)
             },
         )
         transferEngine.startServer()
@@ -57,11 +72,6 @@ class AndroPCApp : Application() {
         )
         discovery.start()
         updates = UpdateManager(this)
-    }
-
-    private fun CoroutineScope.launchClipboardCopy(fromName: String, text: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText("From $fromName", text))
     }
 
     fun rotateIdentityKeys() {

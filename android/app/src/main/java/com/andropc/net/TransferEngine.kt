@@ -84,6 +84,8 @@ class TransferEngine(
     var identity: DeviceIdentity,
     private val onClipboardReceived: (TrustedDevice, String) -> Unit = { _, _ -> },
     private val onTransferNotification: (TransferProgress) -> Unit = {},
+    private val onIncomingOffer: (IncomingOffer) -> Unit = {},
+    private val onOfferResolved: (String) -> Unit = {},
 ) {
     var listenPort: Int by mutableStateOf(ProtocolConstants.TRANSFER_PORT)
         private set
@@ -102,6 +104,26 @@ class TransferEngine(
 
     var log: List<String> by mutableStateOf(emptyList())
         private set
+
+    var latestClipboardBanner: Pair<String, String>? by mutableStateOf(null)
+        private set
+
+    fun dismissProgress() {
+        activeProgress = null
+    }
+
+    fun dismissClipboardBanner() {
+        latestClipboardBanner = null
+    }
+
+    fun respondToOffer(transferId: String, accept: Boolean, alwaysAutoAccept: Boolean = false) {
+        val offer = pendingOffers.firstOrNull { it.transferId == transferId } ?: return
+        if (accept && alwaysAutoAccept) {
+            store.upsertDevice(offer.peer.copy(autoAccept = true))
+        }
+        offer.respond(accept)
+        onOfferResolved(transferId)
+    }
 
     private val running = AtomicBoolean(false)
     private var serverSocket: SSLServerSocket? = null
@@ -365,7 +387,7 @@ class TransferEngine(
             sharedKeyHex = sharedKey,
             lastIp = peerIp,
             lastPort = clientPort,
-            autoAccept = true,
+            autoAccept = !settings.askBeforeAccept,
         )
         store.upsertDevice(dev)
         settings.selectedDeviceId = dev.deviceId
@@ -448,6 +470,8 @@ class TransferEngine(
         FrameCodec.writeFrame(out, JSONObject().apply {
             put("type", "CLIPBOARD_ACK"); put("msgId", msgId); put("ok", true)
         })
+        latestClipboardBanner = dev.deviceName to text
+        appendLog("Clipboard received from ${dev.deviceName} (${text.length} chars)")
         onClipboardReceived(dev, text)
     }
 
@@ -473,17 +497,19 @@ class TransferEngine(
             if (i == 0) firstFileName = f.optString("name", "file")
         }
 
-        if (settings.askBeforeAccept || !dev.autoAccept) {
+        if (!dev.autoAccept) {
             val deferred = CompletableDeferred<Boolean>()
             val pending = IncomingOffer(transferId, dev, filesArr.length(), totalBytes, firstFileName, deferred)
             pendingOffers = pendingOffers + pending
             emitProgress(TransferProgress(transferId, "receiving", dev.deviceName, "Waiting for approval…", 0, filesArr.length(), 0L, totalBytes, 0.0, "pending_approval"))
+            onIncomingOffer(pending)
             val accepted = runCatching {
                 kotlinx.coroutines.runBlocking {
                     kotlinx.coroutines.withTimeout(120_000L) { deferred.await() }
                 }
             }.getOrDefault(false)
             pendingOffers = pendingOffers.filterNot { it.transferId == transferId }
+            onOfferResolved(transferId)
             if (!accepted) {
                 FrameCodec.writeFrame(out, JSONObject().apply {
                     put("type", "TRANSFER_DECLINE"); put("transferId", transferId); put("reason", "Declined by user")
@@ -769,7 +795,7 @@ class TransferEngine(
                 sharedKeyHex = sharedKey,
                 lastIp = ip,
                 lastPort = port,
-                autoAccept = true,
+                autoAccept = !settings.askBeforeAccept,
             )
             store.upsertDevice(dev)
             settings.selectedDeviceId = dev.deviceId
@@ -823,6 +849,20 @@ class TransferEngine(
             throw ProtocolException("SECURITY ALERT: Server failed mutual HMAC check!")
         }
         return Triple(socket, input, out)
+    }
+
+    suspend fun pingDevice(device: TrustedDevice): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val (sock, input, out) = openAuthenticatedClient(device)
+            sock.use {
+                FrameCodec.writeFrame(out, JSONObject().apply {
+                    put("type", "PING")
+                    put("ts", System.currentTimeMillis() / 1000L)
+                })
+                val pong = FrameCodec.readFrame(input).header
+                pong.optString("type") == "PONG"
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun sendClipboard(device: TrustedDevice, text: String) = withContext(Dispatchers.IO) {

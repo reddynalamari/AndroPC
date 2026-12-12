@@ -28,6 +28,7 @@ Both apps speak the same TLS-encrypted wire protocol with pinned device certific
 | Area | What you get |
 |---|---|
 | **QR instant pairing** | Windows displays a high-contrast QR code encoding its LAN IP, port, certificate fingerprint, and one-time 6-digit PIN. Android's built-in CameraX + ZXing scanner pairs and verifies in one scan. |
+| **Native Desktop & Mobile UI** | Both Windows (`Kotlin + Compose Desktop`) and Android (`Kotlin + Jetpack Compose`) share a Material 3 AMOLED/Dark/Light UI with 5 accent colors and zero flicker. |
 | **PC → Android** | Native Windows Explorer drag-and-drop for files or whole folders, file/folder picker, clipboard push, and real-time speed/progress. |
 | **Android → PC** | Pick files, photos/videos, or folders, or share straight from any app via the Android Share Sheet (`Send with AndroPC`). |
 | **Clipboard & snippets** | Send links, code, or text snippets securely in either direction with 1-click Copy. |
