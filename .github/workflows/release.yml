@@ -103,10 +103,9 @@ jobs:
 
       - name: Test & build release APK
         working-directory: android
-        run: >
-          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace
-          -PversionName=${{ needs.version.outputs.version }}
-          -PversionCode=${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace -PversionName=${{ needs.version.outputs.version }} -PversionCode=${{ github.run_number }}
 
       - name: Stage APK
         run: |
@@ -139,8 +138,7 @@ jobs:
         working-directory: windows
         env:
           REL_VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          python -c "from pathlib import Path; import os, re; p = Path('andropc/version.py'); txt = p.read_text(); txt = re.sub(r'APP_VERSION = \"[^\"]+\"', f'APP_VERSION = \"{os.environ[\"REL_VERSION\"]}\"', txt); p.write_text(txt)"
+        run: python scripts/set_version.py
 
       - name: Run security & protocol tests
         working-directory: windows
@@ -155,8 +153,8 @@ jobs:
         run: |
           python -c "from pathlib import Path; from andropc.icons import ensure_app_assets; ensure_app_assets(Path('assets'))"
           pyinstaller --noconfirm --clean andropc.spec
-          mkdir out-exe
-          copy dist\AndroPC-win64.exe "out-exe\AndroPC-v${{ needs.version.outputs.version }}-win64.exe"
+          New-Item -ItemType Directory -Force out-exe | Out-Null
+          Copy-Item "dist/AndroPC-win64.exe" "out-exe/AndroPC-v${{ needs.version.outputs.version }}-win64.exe"
 
       - uses: actions/upload-artifact@v4
         with:
