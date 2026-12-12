@@ -1,0 +1,48 @@
+# Untracked local reference notes
+_notes/
+
+# Gradle & Android
+.gradle/
+android/.gradle/
+build/
+*/build/
+*/*/build/
+.kotlin/
+android/.kotlin/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+android/local.properties
+*.local
+.env
+*.apk
+*.aab
+*.ap_
+output-metadata.json
+
+# Signing and private configuration
+*.jks
+*.keystore
+keystore.properties
+google-services.json
+
+# Python & Windows build
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+windows/build/
+windows/dist/
+windows/*.exe
+dist/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini

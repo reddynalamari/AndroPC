@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android test & debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run unit tests & assemble debug APK
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AndroPC-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+
+  windows:
+    name: Windows test & debug EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        working-directory: windows
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+      - name: Run security & protocol tests
+        working-directory: windows
+        env:
+          PYTHONPATH: ${{ github.workspace }}/windows
+        run: python -m pytest tests -v
+      - name: Generate icon assets & build EXE
+        working-directory: windows
+        env:
+          PYTHONPATH: ${{ github.workspace }}/windows
+        run: |
+          python -c "from pathlib import Path; from andropc.icons import ensure_app_assets; ensure_app_assets(Path('assets'))"
+          pyinstaller --noconfirm --clean andropc.spec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AndroPC-debug-exe
+          path: windows/dist/*.exe

@@ -1,0 +1,204 @@
+name: Release
+
+# Every push to main/master that changes app code builds a signed Android APK and a standalone
+# Windows x64 EXE, generates SHA256SUMS.txt, and publishes a GitHub Release with an auto-incremented version.
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      rollback_to:
+        description: >
+          Optional. An older tag (for example v0.0.3) to rebuild and publish as a NEW, higher version.
+          Android refuses to install an older version over a newer one, so a rollback ships as a newer release.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Compute next version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      previous: ${{ steps.ver.outputs.previous }}
+      target_sha: ${{ steps.ver.outputs.target_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.rollback_to || '' }}
+
+      - name: Compute next version
+        id: ver
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+          ROLLBACK: ${{ inputs.rollback_to || '' }}
+        run: |
+          if [ -n "$ROLLBACK" ] && ! git rev-parse -q --verify "refs/tags/$ROLLBACK" > /dev/null; then
+            echo "::error::rollback_to '$ROLLBACK' is not an existing tag."
+            exit 1
+          fi
+          last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$last" ]; then
+            next="0.0.1"
+          else
+            IFS=. read -r major minor patch <<< "${last#v}"
+            case "$BUMP" in
+              major) major=$((major+1)); minor=0; patch=0 ;;
+              minor) minor=$((minor+1)); patch=0 ;;
+              *)     patch=$((patch+1)) ;;
+            esac
+            next="$major.$minor.$patch"
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          echo "previous=$last" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$next (previous: ${last:-none})"
+
+  build-android:
+    name: Build Android APK
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.target_sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing key (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret - signing with debug key. Updates over a previous install will fail across runners."
+          fi
+
+      - name: Test & build release APK
+        working-directory: android
+        run: >
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace
+          -PversionName=${{ needs.version.outputs.version }}
+          -PversionCode=${{ github.run_number }}
+
+      - name: Stage APK
+        run: |
+          mkdir -p out-apk
+          cp android/app/build/outputs/apk/release/*.apk "out-apk/AndroPC-v${{ needs.version.outputs.version }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-apk
+          path: out-apk/*.apk
+
+  build-windows:
+    name: Build Windows EXE
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.target_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        working-directory: windows
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Embed release version
+        working-directory: windows
+        env:
+          REL_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python -c "from pathlib import Path; import os, re; p = Path('andropc/version.py'); txt = p.read_text(); txt = re.sub(r'APP_VERSION = \"[^\"]+\"', f'APP_VERSION = \"{os.environ[\"REL_VERSION\"]}\"', txt); p.write_text(txt)"
+
+      - name: Run security & protocol tests
+        working-directory: windows
+        env:
+          PYTHONPATH: ${{ github.workspace }}/windows
+        run: python -m pytest tests -v
+
+      - name: Build Windows EXE
+        working-directory: windows
+        env:
+          PYTHONPATH: ${{ github.workspace }}/windows
+        run: |
+          python -c "from pathlib import Path; from andropc.icons import ensure_app_assets; ensure_app_assets(Path('assets'))"
+          pyinstaller --noconfirm --clean andropc.spec
+          mkdir out-exe
+          copy dist\AndroPC-win64.exe "out-exe\AndroPC-v${{ needs.version.outputs.version }}-win64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-exe
+          path: windows/out-exe/*.exe
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build-android, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.target_sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-apk
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-exe
+          path: dist
+
+      - name: Compute SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.apk *.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLLBACK: ${{ inputs.rollback_to || '' }}
+        run: |
+          v="v${{ needs.version.outputs.version }}"
+          title="AndroPC $v"
+          notes="**Windows:** download **AndroPC-$v-win64.exe** and run it.  \n**Android:** download **AndroPC-$v.apk** on Android 9+ and install it (allow *install unknown apps* when prompted).  \n**Verify:** check both files against **SHA256SUMS.txt**."
+          if [ -n "$ROLLBACK" ]; then
+            title="$title (rollback to $ROLLBACK)"
+            notes="Rollback build from **$ROLLBACK** published as a newer version so Android accepts it as an update.  \n\n$notes"
+          fi
+          gh release create "$v" dist/* \
+            --target "${{ needs.version.outputs.target_sha }}" \
+            --title "$title" \
+            --generate-notes \
+            --notes "$notes"
