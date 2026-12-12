@@ -33,6 +33,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -97,14 +100,45 @@ class TransferEngine(
     var pairingExpiresAtMs: Long by mutableStateOf(0L)
         private set
 
+    var log: List<String> by mutableStateOf(emptyList())
+        private set
+
     private val running = AtomicBoolean(false)
     private var serverSocket: SSLServerSocket? = null
     private val rateLimiter = PairingRateLimiter()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val activeSendCancel = AtomicBoolean(false)
+    private val logBuf = ArrayDeque<String>()
+
+    @Synchronized
+    fun appendLog(msg: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        if (logBuf.size >= 250) logBuf.removeFirst()
+        logBuf.addLast("$ts  $msg")
+        log = logBuf.toList()
+    }
+
+    @Synchronized
+    fun clearLog() {
+        logBuf.clear()
+        log = emptyList()
+    }
+
+    fun diagnostics(localIps: List<String>, peerCount: Int): String {
+        val pkg = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+        return buildString {
+            appendLine("App: AndroPC Android v$pkg")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Wi-Fi IPs: ${localIps.joinToString().ifEmpty { "none" }}")
+            appendLine("Listening Port: $listenPort (server=${running.get()})")
+            appendLine("Identity: ${identity.certSha256.take(16)}...")
+            appendLine("Nearby PCs: $peerCount | Paired PCs: ${store.devices.size}")
+        }.trimEnd()
+    }
 
     fun startServer() {
         if (!running.compareAndSet(false, true)) return
+        appendLog("Starting TLS server…")
         Thread(::serverLoop, "andropc-tls-server").apply { isDaemon = true; start() }
     }
 
@@ -112,6 +146,12 @@ class TransferEngine(
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
+        appendLog("TLS server stopped")
+    }
+
+    fun restartServer() {
+        stopServer()
+        startServer()
     }
 
     @Synchronized
@@ -164,7 +204,11 @@ class TransferEngine(
                 break
             }
         }
-        if (bound == null) return
+        if (bound == null) {
+            appendLog("Failed to bind TLS port ${ProtocolConstants.TRANSFER_PORT}..${ProtocolConstants.TRANSFER_PORT_MAX}")
+            return
+        }
+        appendLog("TLS server listening on port $listenPort")
         serverSocket = bound
         while (running.get()) {
             val client = runCatching { bound.accept() as SSLSocket }.getOrNull() ?: break
@@ -627,15 +671,18 @@ class TransferEngine(
     // ------------------------------------------------------------------
 
     suspend fun pairFromQr(qr: QrPairPayload): TrustedDevice = withContext(Dispatchers.IO) {
-        var lastErr: Exception? = null
+        appendLog("QR scanned: ${qr.deviceName} -> ${qr.ips.joinToString()} port=${qr.port}")
+        val errors = mutableListOf<String>()
         for (ip in qr.ips) {
             try {
                 return@withContext pairBlocking(ip, qr.port, qr.certSha256) { _, _ -> qr.pin }
             } catch (e: Exception) {
-                lastErr = e
+                val msg = "${e.javaClass.simpleName}: ${e.message ?: "failed"}"
+                appendLog("QR connect to $ip:${qr.port} failed: $msg")
+                errors.add("$ip:${qr.port} ($msg)")
             }
         }
-        throw lastErr ?: IOException("Could not reach PC at ${qr.ips.joinToString()}")
+        throw IOException("Connection failed to ${errors.joinToString("; ")}")
     }
 
     suspend fun pairManual(
@@ -655,12 +702,14 @@ class TransferEngine(
         expectedCert: String?,
         askPin: (peerName: String, safetyCode: String) -> String?,
     ): TrustedDevice {
+        appendLog("Connecting TLS to $ip:$port…")
         val ctx = CryptoIdentity.createPinnedClientSslContext()
         val socket = (ctx.socketFactory.createSocket() as SSLSocket)
-        socket.connect(InetSocketAddress(ip, port), 5_000)
+        socket.connect(InetSocketAddress(ip, port), 3_000)
         socket.soTimeout = 20_000
         socket.use { s ->
             s.startHandshake()
+            appendLog("TLS handshake OK (${s.session.protocol}) with $ip:$port")
             val peerCertSha = FrameCodec.peerCertSha256(s).lowercase()
             if (expectedCert != null && peerCertSha != expectedCert.lowercase()) {
                 throw ProtocolException("SECURITY ALERT: Certificate fingerprint does not match QR/discovery!")
@@ -724,6 +773,7 @@ class TransferEngine(
             )
             store.upsertDevice(dev)
             settings.selectedDeviceId = dev.deviceId
+            appendLog("Paired & verified with ${dev.deviceName} ($ip:$port)")
             return dev
         }
     }

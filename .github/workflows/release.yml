@@ -191,7 +191,7 @@ jobs:
         run: |
           v="v${{ needs.version.outputs.version }}"
           title="AndroPC $v"
-          notes="**Windows:** download **AndroPC-$v-win64.exe** and run it.  \n**Android:** download **AndroPC-$v.apk** on Android 9+ and install it (allow *install unknown apps* when prompted).  \n**Verify:** check both files against **SHA256SUMS.txt**."
+          notes="**Windows:** download **AndroPC-$v-win64.exe** and run it (if SmartScreen warns *Unknown publisher*, verify against **SHA256SUMS.txt** and click **More info → Run anyway**). Click **Fix Firewall** in the app if your phone cannot reach the PC.  \n**Android:** download **AndroPC-$v.apk** on Android 9+ and install it (allow *install unknown apps* when prompted).  \n**Verify:** check both files against **SHA256SUMS.txt**."
           if [ -n "$ROLLBACK" ]; then
             title="$title (rollback to $ROLLBACK)"
             notes="Rollback build from **$ROLLBACK** published as a newer version so Android accepts it as an update.  \n\n$notes"

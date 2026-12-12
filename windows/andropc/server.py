@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hashlib
 import os
 import secrets
@@ -10,6 +11,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -106,6 +108,21 @@ class TransferServer:
         self._pair_pin: str | None = None
         self._pair_expires: float = 0.0
         self._cancel_transfers: set[str] = set()
+        self._log_lock = threading.Lock()
+        self._logs: deque[str] = deque(maxlen=250)
+
+    def log(self, msg: str) -> None:
+        ts = dt.datetime.now().strftime("%H:%M:%S")
+        with self._log_lock:
+            self._logs.append(f"{ts}  {msg}")
+
+    def get_logs(self) -> list[str]:
+        with self._log_lock:
+            return list(self._logs)
+
+    def clear_logs(self) -> None:
+        with self._log_lock:
+            self._logs.clear()
 
     def start(self) -> int:
         self._ready.clear()
@@ -123,6 +140,7 @@ class TransferServer:
         with self._pair_lock:
             self._pair_pin = pin
             self._pair_expires = time.monotonic() + ttl_seconds
+        self.log(f"Pairing opened (PIN {pin}, TTL {ttl_seconds}s)")
         if self.on_pairing_state:
             self.on_pairing_state(True, pin, ttl_seconds)
         return pin
@@ -168,7 +186,7 @@ class TransferServer:
                 "proto": "andropc",
                 "v": PROTOCOL_VERSION,
                 "ip": primary_ip,
-                "ips": ips[:4],
+                "ips": ips[:8],
                 "port": self.port,
                 "id": self.identity.device_id,
                 "name": self.store.config.device_name,
@@ -206,14 +224,17 @@ class TransferServer:
                     limit=1024 * 1024,
                 )
                 self.port = candidate
+                self.log(f"TLS server listening on 0.0.0.0:{candidate}")
                 return
             except OSError as exc:
+                self.log(f"Port {candidate} unavailable: {exc}")
                 last_err = exc
         raise RuntimeError(f"Could not bind TLS port {TRANSFER_PORT}..{TRANSFER_PORT_FALLBACK_MAX}: {last_err}")
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer_addr = writer.get_extra_info("peername")
         peer_ip = peer_addr[0] if isinstance(peer_addr, tuple) else ""
+        self.log(f"Incoming TLS connection from {peer_ip}")
         nonce_hex = secrets.token_bytes(32).hex()
         authed_device: TrustedDevice | None = None
 
@@ -272,8 +293,8 @@ class TransferServer:
                 else:
                     await write_frame(writer, {"type": "ERROR", "code": "UNKNOWN_TYPE", "message": f"Unsupported: {msg_type}"})
 
-        except (ProtocolError, asyncio.TimeoutError, ConnectionError, OSError):
-            pass
+        except (ProtocolError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            self.log(f"Connection from {peer_ip} closed: {type(exc).__name__}: {exc}")
         finally:
             try:
                 writer.close()
@@ -323,6 +344,7 @@ class TransferServer:
         if not pin or len(client_rand) != 64 or not verify_pin_proof(pin, nonce_hex, client_cert, self.identity.cert_sha256, proof_hex):
             lock_s = self._rate_limiter.record_failure()
             msg = f"Invalid PIN. Locked for {lock_s}s." if lock_s else "Invalid 6-digit PIN."
+            self.log(f"Pairing failed for {client_name} ({peer_ip}): {msg}")
             await write_frame(writer, {"type": "PAIR_FAIL", "message": msg})
             return None
 
@@ -342,6 +364,7 @@ class TransferServer:
         )
         self.store.upsert_device(dev)
         self.close_pairing()
+        self.log(f"Paired with {client_name} ({peer_ip})")
 
         await write_frame(
             writer,

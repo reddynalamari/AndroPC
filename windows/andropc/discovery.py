@@ -48,13 +48,19 @@ def get_local_ipv4_addresses() -> list[str]:
     except OSError:
         pass
 
-    # Deprioritize virtual adapters (e.g. 172.x WSL/Docker/Hyper-V) behind 192.168./10. LAN IPs
+    # Deprioritize virtual adapters (VirtualBox .56.1, WSL/Docker 172.16-31, Tailscale 100.x) behind real Wi-Fi/LAN IPs
+    primary_ip = found[0] if found else None
+
     def _rank(ip: str) -> tuple[int, str]:
-        if ip.startswith("192.168."):
+        if ip == primary_ip and not ip.startswith("192.168.56."):
             return (0, ip)
-        if ip.startswith("10."):
+        if ip.startswith("192.168.") and not ip.startswith("192.168.56."):
             return (1, ip)
-        return (2, ip)
+        if ip.startswith("10."):
+            return (2, ip)
+        if ip.startswith("192.168.56.") or ip.startswith("172.") or ip.startswith("100."):
+            return (4, ip)
+        return (3, ip)
 
     return sorted(found, key=_rank)
 

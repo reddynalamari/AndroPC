@@ -1,0 +1,30 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(0, 1, 0, 0),
+    prodvers=(0, 1, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        u'040904B0',
+        [
+          StringStruct(u'CompanyName', u'Shashidhar Reddy'),
+          StringStruct(u'FileDescription', u'AndroPC - Encrypted Wi-Fi File Transfer'),
+          StringStruct(u'FileVersion', u'0.1.0.0'),
+          StringStruct(u'InternalName', u'AndroPC'),
+          StringStruct(u'LegalCopyright', u'Copyright 2026 Shashidhar Reddy (Apache 2.0)'),
+          StringStruct(u'OriginalFilename', u'AndroPC-win64.exe'),
+          StringStruct(u'ProductName', u'AndroPC'),
+          StringStruct(u'ProductVersion', u'0.1.0'),
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)

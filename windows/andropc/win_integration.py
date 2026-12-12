@@ -5,10 +5,12 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
-import sys
 from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
+
+FIREWALL_RULE_TCP = "AndroPC TCP"
+FIREWALL_RULE_UDP = "AndroPC UDP"
 
 
 def set_dark_titlebar(tk_window, dark: bool = True) -> None:
@@ -19,7 +21,6 @@ def set_dark_titlebar(tk_window, dark: bool = True) -> None:
         tk_window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
         value = ctypes.c_int(1 if dark else 0)
-        # DWMWA_USE_IMMUTABLE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19
         for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
@@ -90,25 +91,43 @@ class FileDropHook:
             self._hwnd = None
 
 
-def configure_windows_firewall(port_tcp: int, port_udp: int) -> tuple[bool, str]:
-    """Add Private-network inbound rules for AndroPC via elevated UAC prompt if needed."""
+def is_firewall_rule_configured() -> bool:
+    """Check whether the AndroPC inbound TCP firewall rule is present."""
+    if os.name != "nt":
+        return True
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE_TCP}"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=creationflags,
+        )
+        return res.returncode == 0 and FIREWALL_RULE_TCP in res.stdout
+    except Exception:
+        return False
+
+
+def configure_windows_firewall(port_tcp: int = 49502, port_udp: int = 49501) -> tuple[bool, str]:
+    """Add Private & Public inbound firewall rules for AndroPC ports via UAC elevation."""
     if os.name != "nt":
         return False, "Only applicable on Windows"
 
-    exe_path = str(Path(sys.executable).resolve())
+    # Bind by port range (49502-49510) across private,public so exe version updates keep working seamlessly.
     cmds = (
-        f'netsh advfirewall firewall delete rule name="AndroPC TCP" >NUL 2>&1 & '
-        f'netsh advfirewall firewall delete rule name="AndroPC UDP" >NUL 2>&1 & '
-        f'netsh advfirewall firewall add rule name="AndroPC TCP" dir=in action=allow '
-        f'protocol=TCP localport={port_tcp} profile=private program="{exe_path}" & '
-        f'netsh advfirewall firewall add rule name="AndroPC UDP" dir=in action=allow '
-        f'protocol=UDP localport={port_udp} profile=private'
+        f'netsh advfirewall firewall delete rule name="{FIREWALL_RULE_TCP}" >NUL 2>&1 & '
+        f'netsh advfirewall firewall delete rule name="{FIREWALL_RULE_UDP}" >NUL 2>&1 & '
+        f'netsh advfirewall firewall add rule name="{FIREWALL_RULE_TCP}" dir=in action=allow '
+        f'protocol=TCP localport=49502-49510 profile=private,public & '
+        f'netsh advfirewall firewall add rule name="{FIREWALL_RULE_UDP}" dir=in action=allow '
+        f'protocol=UDP localport={port_udp} profile=private,public'
     )
     try:
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmds}", None, 0)
         if int(rc) > 32:
-            return True, "Firewall rules requested (Private network)."
-        return False, "Elevation was cancelled."
+            return True, "Firewall rules requested (Private & Public Wi-Fi, TCP 49502-49510 + UDP 49501)."
+        return False, "UAC prompt was cancelled."
     except Exception as exc:
         return False, str(exc)
 

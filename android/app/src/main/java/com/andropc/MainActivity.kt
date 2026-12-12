@@ -41,6 +41,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -105,9 +106,11 @@ private fun MainShell() {
 
     var tab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    var openDeveloperOnSettings by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(!settings.guideSeen) }
     var qrPairingBusy by remember { mutableStateOf(false) }
+    var connectionError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(settings.keepAwake) {
         val activity = ctx as? ComponentActivity ?: return@LaunchedEffect
@@ -137,7 +140,7 @@ private fun MainShell() {
                         Toast.makeText(ctx, "Paired & verified with ${dev.deviceName}", Toast.LENGTH_SHORT).show()
                         tab = 0
                     } catch (e: Exception) {
-                        Toast.makeText(ctx, e.message ?: "QR pairing failed", Toast.LENGTH_LONG).show()
+                        connectionError = e.message ?: "QR pairing failed"
                     } finally {
                         qrPairingBusy = false
                     }
@@ -149,10 +152,11 @@ private fun MainShell() {
     }
 
     if (showSettings) {
-        BackHandler { showSettings = false }
+        BackHandler { showSettings = false; openDeveloperOnSettings = false }
         SettingsScreen(
-            onReplayGuide = { showSettings = false; showGuide = true },
-            onClose = { showSettings = false },
+            initialDeveloperOpen = openDeveloperOnSettings,
+            onReplayGuide = { showSettings = false; openDeveloperOnSettings = false; showGuide = true },
+            onClose = { showSettings = false; openDeveloperOnSettings = false },
         )
         return
     }
@@ -263,6 +267,33 @@ private fun MainShell() {
                 }
             },
             confirmButton = {},
+        )
+    }
+
+    connectionError?.let { err ->
+        AlertDialog(
+            onDismissRequest = { connectionError = null },
+            title = { Text("Connection failed") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(err, fontSize = 13.sp)
+                    Text(
+                        "Quick checks:\n1. Both devices must be on the same Wi-Fi (or phone hotspot).\n2. In AndroPC on your Windows PC, click 'Fix Firewall' to allow ports 49502-49510.\n3. Check Settings → Developer options for exact connection logs.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    connectionError = null
+                    openDeveloperOnSettings = true
+                    showSettings = true
+                }) { Text("Developer log") }
+            },
+            dismissButton = {
+                TextButton(onClick = { connectionError = null }) { Text("Close") }
+            },
         )
     }
 }

@@ -1,7 +1,12 @@
 package com.andropc.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,12 +56,17 @@ import com.andropc.crypto.CryptoIdentity
 import com.andropc.data.Accents
 
 @Composable
-fun SettingsScreen(onReplayGuide: () -> Unit, onClose: () -> Unit) {
+fun SettingsScreen(
+    initialDeveloperOpen: Boolean = false,
+    onReplayGuide: () -> Unit,
+    onClose: () -> Unit,
+) {
     val ctx = LocalContext.current
     val app = ctx.andropcApp
     val s = ctx.appSettings
     var showHistory by remember { mutableStateOf(false) }
     var showRotateConfirm by remember { mutableStateOf(false) }
+    var showDeveloper by remember { mutableStateOf(initialDeveloperOpen) }
     var nameDraft by remember { mutableStateOf(s.deviceName) }
 
     if (showHistory) {
@@ -180,6 +190,22 @@ fun SettingsScreen(onReplayGuide: () -> Unit, onClose: () -> Unit) {
                 )
             }
         }
+
+        item {
+            SettingsCard("Developer options") {
+                Row(
+                    Modifier.fillMaxWidth().clickable { showDeveloper = !showDeveloper }.padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Diagnostics & live log", fontWeight = FontWeight.Medium)
+                    Text(if (showDeveloper) "Hide" else "Show", color = MaterialTheme.colorScheme.primary)
+                }
+                if (showDeveloper) {
+                    DeveloperSection()
+                }
+            }
+        }
     }
 
     if (showRotateConfirm) {
@@ -196,6 +222,53 @@ fun SettingsScreen(onReplayGuide: () -> Unit, onClose: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { showRotateConfirm = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun DeveloperSection() {
+    val ctx = LocalContext.current
+    val app = ctx.andropcApp
+    val engine = app.transferEngine
+    val disc = app.discovery
+    val localIps = remember(engine.log.size) { disc.localIpv4Addresses() }
+    val report = remember(engine.log, disc.peers.size, localIps) {
+        engine.diagnostics(localIps, disc.peers.size) +
+            "\n--- Log ---\n" +
+            engine.log.joinToString("\n").ifEmpty { "(empty)" }
+    }
+
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AndroPC log", report))
+            Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+        }) { Text("Copy all") }
+        OutlinedButton(onClick = {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+            ctx.startActivity(Intent.createChooser(send, "Share log"))
+        }) { Text("Share") }
+        OutlinedButton(onClick = { engine.clearLog() }) { Text("Clear") }
+    }
+    OutlinedButton(
+        onClick = {
+            engine.restartServer()
+            disc.scanNow()
+            Toast.makeText(ctx, "Server & scan restarted", Toast.LENGTH_SHORT).show()
+        },
+        modifier = Modifier.padding(bottom = 8.dp),
+    ) { Text("Restart server & scan") }
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(12.dp),
+    ) {
+        SelectionContainer {
+            Text(report, fontSize = 11.sp, fontFamily = FontFamily.Monospace, lineHeight = 15.sp)
+        }
     }
 }
 

@@ -30,7 +30,7 @@ from .updater import (
     is_newer_version,
 )
 from .version import APP_NAME, APP_VERSION
-from .win_integration import FileDropHook, configure_windows_firewall, open_path_in_explorer
+from .win_integration import FileDropHook, configure_windows_firewall, is_firewall_rule_configured, open_path_in_explorer
 
 
 def _palette(theme_mode: int, accent_idx: int) -> dict[str, str]:
@@ -270,6 +270,7 @@ class AndroPCApp(ctk.CTk):
         self.update_status_text = f"Installed: v{APP_VERSION}"
         self._qr_status_label: ctk.CTkLabel | None = None
         self._qr_ips_text: str = ""
+        self.firewall_ok: bool = True  # updated async right after init
 
         # Services
         self.server = TransferServer(
@@ -303,6 +304,7 @@ class AndroPCApp(ctk.CTk):
 
         self.after(50, lambda: set_dark_titlebar(self, self.colors["mode"] == "dark"))
         self.after(100, lambda: setattr(self, "_drop_hook", FileDropHook(self, self._on_files_dropped)))
+        self.after(200, self._refresh_firewall_status)
         self.after(1000, self._tick_pairing_timer)
         if self.store.config.update_auto:
             self.after(1500, lambda: self._check_updates(manual=False))
@@ -433,6 +435,10 @@ class AndroPCApp(ctk.CTk):
             font=ctk.CTkFont(size=13),
             text_color=c["muted"],
         ).pack(anchor="w", pady=(0, 16))
+
+        # Firewall warning banner if rule missing
+        if not self.firewall_ok:
+            self._render_firewall_banner(scroll)
 
         # Incoming approval banner if pending
         for offer in self.pending_offers:
@@ -659,6 +665,9 @@ class AndroPCApp(ctk.CTk):
 
         ctk.CTkLabel(scroll, text="Devices & Pairing", font=ctk.CTkFont(size=24, weight="bold"), text_color=c["text"]).pack(anchor="w", pady=(0, 4))
         ctk.CTkLabel(scroll, text="Devices pair once using a 6-digit PIN and verify each other with cryptographic certificates.", font=ctk.CTkFont(size=13), text_color=c["muted"]).pack(anchor="w", pady=(0, 16))
+
+        if not self.firewall_ok:
+            self._render_firewall_banner(scroll)
 
         # This PC card + Pairing Mode
         pc_card = ctk.CTkFrame(scroll, fg_color=c["surface"], corner_radius=16, border_width=1, border_color=c["border"])
@@ -903,6 +912,23 @@ class AndroPCApp(ctk.CTk):
         ctk.CTkButton(ubtns, text="Check Now", fg_color=c["surface2"], text_color=c["text"], command=lambda: self._check_updates(manual=True)).pack(side="left", padx=(0, 8))
         if self.available_release:
             ctk.CTkButton(ubtns, text=f"Install {self.available_release.tag}", fg_color=c["accent"], command=self._install_update).pack(side="left")
+
+        # Developer Options (Diagnostics & Live Log)
+        dev_card = ctk.CTkFrame(scroll, fg_color=c["surface"], corner_radius=16, border_width=1, border_color=c["border"])
+        dev_card.pack(fill="x", pady=(0, 14))
+        ctk.CTkLabel(dev_card, text="Developer Options", font=ctk.CTkFont(size=15, weight="bold"), text_color=c["text"]).pack(anchor="w", padx=18, pady=(14, 6))
+        diag_text = self._build_diagnostics_report()
+        dev_btns = ctk.CTkFrame(dev_card, fg_color="transparent")
+        dev_btns.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkButton(dev_btns, text="Copy All", width=95, fg_color=c["accent"], command=lambda: self._copy_text(diag_text)).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(dev_btns, text="Clear Log", width=95, fg_color=c["surface2"], text_color=c["text"], command=self._clear_dev_log).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(dev_btns, text="Test Local TLS", width=120, fg_color=c["surface2"], text_color=c["text"], command=self._test_local_tls).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(dev_btns, text="Restart Server", width=120, fg_color=c["surface2"], text_color=c["text"], command=self._restart_server).pack(side="left")
+
+        log_box = ctk.CTkTextbox(dev_card, height=190, fg_color=c["surface2"], text_color=c["text"], font=ctk.CTkFont(family="Consolas", size=11), corner_radius=10)
+        log_box.pack(fill="x", padx=18, pady=(0, 14))
+        log_box.insert("1.0", diag_text)
+        log_box.configure(state="disabled")
 
     # ------------------------------------------------------------------
     # Actions & Event Handlers
@@ -1197,8 +1223,104 @@ class AndroPCApp(ctk.CTk):
             self.store.save_config()
             self._select_tab("settings")
 
+    def _render_firewall_banner(self, parent) -> None:
+        c = self.colors
+        banner = ctk.CTkFrame(parent, fg_color=c["surface"], corner_radius=14, border_width=2, border_color=c["orange"])
+        banner.pack(fill="x", pady=(0, 14))
+        row = ctk.CTkFrame(banner, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=12)
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            info,
+            text="Windows Firewall rule not configured",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=c["orange"],
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            info,
+            text="If your phone says 'connection fail', allow AndroPC ports (TCP 49502-49510, UDP 49501) in Windows Firewall.",
+            font=ctk.CTkFont(size=12),
+            text_color=c["muted"],
+        ).pack(anchor="w")
+        ctk.CTkButton(
+            row,
+            text="Fix Firewall",
+            fg_color=c["orange"],
+            text_color="#000000",
+            font=ctk.CTkFont(weight="bold"),
+            width=120,
+            command=self._allow_firewall,
+        ).pack(side="right", padx=(12, 0))
+
+    def _refresh_firewall_status(self) -> None:
+        def _check() -> None:
+            ok = is_firewall_rule_configured()
+            self.server.log(f"Firewall rule check: {'OK' if ok else 'NOT FOUND'}")
+            self.after(0, lambda v=ok: self._set_firewall_state(v))
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _set_firewall_state(self, ok: bool) -> None:
+        changed = self.firewall_ok != ok
+        self.firewall_ok = ok
+        if changed and self.current_tab in ("transfer", "devices", "settings"):
+            self._select_tab(self.current_tab)
+
+    def _build_diagnostics_report(self) -> str:
+        import platform as _plat
+
+        ips = ", ".join(get_local_ipv4_addresses()) or "none"
+        lines = [
+            f"App: AndroPC Windows v{APP_VERSION}",
+            f"OS: {_plat.system()} {_plat.release()} ({_plat.version()})",
+            f"Local IPs: {ips}",
+            f"Listening Port: {self.listen_port}",
+            f"Firewall Rule: {'Configured' if self.firewall_ok else 'Missing'}",
+            f"Pairing Open: {self.server.is_pairing_open()} ({self.server.pairing_remaining_seconds()}s)",
+            f"Identity: {self.identity.cert_sha256[:16]}...",
+            f"Nearby Peers: {len(self.nearby_peers)} | Paired: {len(self.store.devices)}",
+            "--- Log ---",
+        ]
+        logs = self.server.get_logs()
+        lines.extend(logs if logs else ["(empty)"])
+        return "\n".join(lines)
+
+    def _clear_dev_log(self) -> None:
+        self.server.clear_logs()
+        if self.current_tab == "settings":
+            self._select_tab("settings")
+
+    def _test_local_tls(self) -> None:
+        def _run() -> None:
+            import ssl
+            import socket as _sock
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with _sock.create_connection(("127.0.0.1", self.listen_port), timeout=3) as raw:
+                    with ctx.wrap_socket(raw) as tls:
+                        self.server.log(f"Loopback TLS self-test OK: {tls.version()} {tls.cipher()[0]}")
+                self.after(0, lambda: messagebox.showinfo("Self-Test Passed", f"TLS server responded on 127.0.0.1:{self.listen_port}.", parent=self))
+            except Exception as exc:
+                self.server.log(f"Loopback TLS self-test FAILED: {exc}")
+                self.after(0, lambda m=str(exc): messagebox.showerror("Self-Test Failed", m, parent=self))
+            self.after(0, lambda: self.current_tab == "settings" and self._select_tab("settings"))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _restart_server(self) -> None:
+        self.server.stop()
+        self.listen_port = self.server.start()
+        self.discovery.send_beacon_now()
+        if self.current_tab == "settings":
+            self._select_tab("settings")
+
     def _allow_firewall(self) -> None:
         ok, msg = configure_windows_firewall(self.listen_port, 49501)
+        self.server.log(f"Firewall configure: {msg}")
+        self.after(1500, self._refresh_firewall_status)
         messagebox.showinfo("Windows Firewall", msg, parent=self)
 
     def _rotate_keys(self) -> None:

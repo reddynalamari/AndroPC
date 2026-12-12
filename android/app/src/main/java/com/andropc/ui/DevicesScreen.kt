@@ -242,6 +242,7 @@ fun DevicesScreen(onOpenScanner: () -> Unit) {
                             }
                             Toast.makeText(ctx, "Paired with ${dev.deviceName}", Toast.LENGTH_SHORT).show()
                         } catch (e: Exception) {
+                            engine.appendLog("Peer pair failed: ${e.javaClass.simpleName}: ${e.message}")
                             if (e.message?.contains("cancelled", true) != true) {
                                 Toast.makeText(ctx, e.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
                             }
@@ -302,6 +303,7 @@ fun DevicesScreen(onOpenScanner: () -> Unit) {
                         }
                         Toast.makeText(ctx, "Paired with ${dev.deviceName}", Toast.LENGTH_SHORT).show()
                     } catch (e: Exception) {
+                        engine.appendLog("Manual pair failed ($ip:$port): ${e.javaClass.simpleName}: ${e.message}")
                         if (e.message?.contains("cancelled", true) != true) {
                             Toast.makeText(ctx, e.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
                         }
