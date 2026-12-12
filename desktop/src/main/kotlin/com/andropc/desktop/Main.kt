@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.AlertDialog
@@ -66,6 +67,7 @@ import com.andropc.desktop.ui.AndroPCDesktopTheme
 import com.andropc.desktop.ui.DesktopState
 import com.andropc.desktop.ui.DevicesScreen
 import com.andropc.desktop.ui.HistoryScreen
+import com.andropc.desktop.ui.SearchPhoneScreen
 import com.andropc.desktop.ui.SendReceiveScreen
 import com.andropc.desktop.ui.SettingsScreen
 import com.andropc.desktop.ui.StatusGreen
@@ -86,34 +88,74 @@ import java.awt.dnd.DropTargetDragEvent
 import java.awt.dnd.DropTargetDropEvent
 import java.awt.dnd.DropTargetEvent
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.channels.FileLock
+import java.util.Base64
 import javax.swing.SwingUtilities
 
-private fun tryFocusExistingInstance(dataDir: File): Boolean {
+private fun parseCliFiles(args: Array<String>): List<File> =
+    args.filter { !it.startsWith("--") && it.isNotBlank() }
+        .map { File(it) }
+        .filter { it.exists() }
+
+private fun trySendToExistingInstance(dataDir: File, paths: List<File>): Boolean {
     val portFile = File(dataDir, "instance.port")
     if (!portFile.exists()) return false
     val port = portFile.readText().trim().toIntOrNull() ?: return false
     return runCatching {
         Socket(InetAddress.getLoopbackAddress(), port).use { s ->
-            s.soTimeout = 1000
-            s.getOutputStream().write("SHOW\n".toByteArray())
+            s.soTimeout = 1500
+            val payload = if (paths.isEmpty()) {
+                "SHOW\n"
+            } else {
+                val enc = Base64.getEncoder()
+                "STAGE|" + paths.joinToString("|") {
+                    enc.encodeToString(it.absolutePath.toByteArray(Charsets.UTF_8))
+                } + "\n"
+            }
+            s.getOutputStream().write(payload.toByteArray(Charsets.UTF_8))
             s.getOutputStream().flush()
         }
         true
     }.getOrDefault(false)
 }
 
-fun main() {
-    val preStore = ConfigStore()
-    if (tryFocusExistingInstance(preStore.dataDir)) {
-        return
+private var instanceLockRaf: RandomAccessFile? = null
+private var instanceLock: FileLock? = null
+
+private fun acquireInstanceOrForward(dataDir: File, paths: List<File>): Boolean {
+    if (trySendToExistingInstance(dataDir, paths)) return false
+    dataDir.mkdirs()
+    val lockFile = File(dataDir, "instance.lock")
+    val raf = runCatching { RandomAccessFile(lockFile, "rw") }.getOrNull()
+    val lock = runCatching { raf?.channel?.tryLock() }.getOrNull()
+    if (lock != null) {
+        instanceLockRaf = raf
+        instanceLock = lock
+        return true
     }
-    runApplication(preStore)
+    runCatching { raf?.close() }
+    // Another instance is currently booting (e.g., multi-select from Windows Explorer); wait briefly for its port.
+    repeat(25) {
+        Thread.sleep(100L)
+        if (trySendToExistingInstance(dataDir, paths)) return false
+    }
+    return true
 }
 
-private fun runApplication(store: ConfigStore) = application {
+fun main(args: Array<String>) {
+    val preStore = ConfigStore()
+    val cliFiles = parseCliFiles(args)
+    if (!acquireInstanceOrForward(preStore.dataDir, cliFiles)) {
+        return
+    }
+    runApplication(preStore, cliFiles)
+}
+
+private fun runApplication(store: ConfigStore, initialCliFiles: List<File>) = application {
     val identity = remember { CryptoIdentity.loadOrCreate(store.identityDir) }
     val updates = remember { UpdateManager() }
     val trayState = rememberTrayState()
@@ -197,7 +239,11 @@ private fun runApplication(store: ConfigStore) = application {
             updates = updates,
             onOpenThemeApply = {},
             onExitApp = ::exitApplication,
-        )
+        ).apply {
+            if (initialCliFiles.isNotEmpty()) {
+                stagedFiles = TransferEngine.expandPaths(initialCliFiles)
+            }
+        }
     }
 
     Window(
@@ -228,9 +274,29 @@ private fun runApplication(store: ConfigStore) = application {
                         val sock = runCatching { srv.accept() }.getOrNull() ?: break
                         runCatching {
                             sock.use { s ->
-                                val cmd = s.getInputStream().bufferedReader().readLine()
+                                val cmd = s.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: ""
                                 if (cmd == "SHOW") {
                                     SwingUtilities.invokeLater {
+                                        window.isVisible = true
+                                        window.extendedState = Frame.NORMAL
+                                        window.toFront()
+                                        window.requestFocus()
+                                    }
+                                } else if (cmd.startsWith("STAGE|")) {
+                                    val dec = Base64.getDecoder()
+                                    val files = cmd.removePrefix("STAGE|").split('|')
+                                        .filter { it.isNotBlank() }
+                                        .mapNotNull { runCatching { File(String(dec.decode(it), Charsets.UTF_8)) }.getOrNull() }
+                                        .filter { it.exists() }
+                                    val expanded = if (files.isNotEmpty()) TransferEngine.expandPaths(files) else emptyList()
+                                    SwingUtilities.invokeLater {
+                                        if (expanded.isNotEmpty()) {
+                                            val existing = state.stagedFiles.mapTo(HashSet()) { it.file.absolutePath }
+                                            val added = expanded.filter { it.file.absolutePath !in existing }
+                                            state.stagedFiles = state.stagedFiles + added
+                                            state.currentTab = "transfer"
+                                            state.notify("Added ${expanded.size} file(s) from Windows Explorer")
+                                        }
                                         window.isVisible = true
                                         window.extendedState = Frame.NORMAL
                                         window.toFront()
@@ -255,6 +321,9 @@ private fun runApplication(store: ConfigStore) = application {
             val fw = withContext(Dispatchers.IO) { WindowsIntegration.isFirewallConfigured() }
             state.firewallOk = fw
             engine.appendLog("Firewall rule check: ${if (fw) "OK" else "NOT FOUND"}")
+            if (cfg.explorerContextMenu) {
+                withContext(Dispatchers.IO) { WindowsIntegration.setExplorerMenuRegistered(true) }
+            }
             if (cfg.updateAuto) updates.check(manual = false)
         }
         LaunchedEffect(state.toastMessage) {
@@ -327,6 +396,7 @@ private fun runApplication(store: ConfigStore) = application {
 
                             val nav = listOf(
                                 Triple("transfer", "Send & Receive", Icons.AutoMirrored.Rounded.Send),
+                                Triple("search", "Search Phone", Icons.Rounded.Search),
                                 Triple("devices", "Devices & Pairing", Icons.Rounded.Devices),
                                 Triple("history", "Clipboard & History", Icons.Rounded.History),
                                 Triple("settings", "Settings & Dev", Icons.Rounded.Settings),
@@ -410,6 +480,7 @@ private fun runApplication(store: ConfigStore) = application {
                     ) {
                         when (state.currentTab) {
                             "transfer" -> SendReceiveScreen(state)
+                            "search" -> SearchPhoneScreen(state)
                             "devices" -> DevicesScreen(state)
                             "history" -> HistoryScreen(state)
                             else -> SettingsScreen(state)

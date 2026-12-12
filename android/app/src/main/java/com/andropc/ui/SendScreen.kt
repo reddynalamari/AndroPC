@@ -411,8 +411,10 @@ fun TransferProgressCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val dir = if (p.direction == "sending") "Sending to" else "Receiving from"
+            val pct = if (p.totalBytes > 0L) ((p.bytesDone * 100L) / p.totalBytes).toInt().coerceIn(0, 100) else 0
+            val pctTag = if (p.status == "active" && p.totalBytes > 0L) " · $pct%" else ""
             Text(
-                "$dir ${p.peerName} · ${p.status.replace('_', ' ')}",
+                "$dir ${p.peerName} · ${p.status.replace('_', ' ')}$pctTag",
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -435,9 +437,13 @@ fun TransferProgressCard(
         }
         LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
         val speed = if (p.speedBps > 1.0) " · ${SecurityUtils.formatBytes(p.speedBps.toLong())}/s" else ""
+        val eta = if (p.status == "active" && p.speedBps > 1024.0 && p.totalBytes > p.bytesDone) {
+            val sec = ((p.totalBytes - p.bytesDone) / p.speedBps).toLong().coerceAtLeast(1L)
+            if (sec < 60) " · ~${sec}s left" else " · ~${sec / 60}m ${sec % 60}s left"
+        } else ""
         Text(
             p.error.ifEmpty {
-                "${p.currentFile} (${p.fileIndex}/${p.fileCount}) · ${SecurityUtils.formatBytes(p.bytesDone)} / ${SecurityUtils.formatBytes(p.totalBytes)}$speed"
+                "${p.currentFile} (${p.fileIndex}/${p.fileCount}) · ${SecurityUtils.formatBytes(p.bytesDone)} / ${SecurityUtils.formatBytes(p.totalBytes)}$speed$eta"
             },
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),

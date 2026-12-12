@@ -60,6 +60,18 @@ class AndroPCApp : Application() {
             onOfferResolved = { tid ->
                 OfferNotifier.dismissOffer(this@AndroPCApp, tid)
             },
+            onSearchRequest = { req ->
+                OfferNotifier.showSearchRequest(this@AndroPCApp, req)
+            },
+            onSearchResolved = { rid ->
+                OfferNotifier.dismissSearchRequest(this@AndroPCApp, rid)
+            },
+            onPullRequest = { req ->
+                OfferNotifier.showPullRequest(this@AndroPCApp, req)
+            },
+            onPullResolved = { rid ->
+                OfferNotifier.dismissPullRequest(this@AndroPCApp, rid)
+            },
         )
         transferEngine.startServer()
 

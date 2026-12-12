@@ -100,4 +100,73 @@ object WindowsIntegration {
             }
         }
     }
+
+    fun resolveExeForShell(): File? {
+        if (!System.getProperty("os.name").lowercase().contains("win")) return null
+        val cur = runCatching { ProcessHandle.current().info().command().orElse(null) }.getOrNull()?.let { File(it) }
+        if (cur != null && cur.isFile && cur.name.equals("AndroPC.exe", ignoreCase = true)) {
+            return cur
+        }
+        val installed = File(System.getenv("LOCALAPPDATA") ?: "", "AndroPC\\app_bin\\AndroPC.exe")
+        return if (installed.isFile) installed else null
+    }
+
+    fun isExplorerMenuRegistered(): Boolean {
+        if (!System.getProperty("os.name").lowercase().contains("win")) return false
+        val sendToLink = File(System.getenv("APPDATA") ?: "", "Microsoft\\Windows\\SendTo\\AndroPC.lnk")
+        val regOk = runCatching {
+            val proc = ProcessBuilder("reg", "query", "HKCU\\Software\\Classes\\*\\shell\\AndroPC")
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor(3, TimeUnit.SECONDS)
+            proc.exitValue() == 0
+        }.getOrDefault(false)
+        return sendToLink.exists() && regOk
+    }
+
+    fun setExplorerMenuRegistered(enable: Boolean): Pair<Boolean, String> {
+        if (!System.getProperty("os.name").lowercase().contains("win")) {
+            return false to "Windows only"
+        }
+        val sendToLink = File(System.getenv("APPDATA") ?: "", "Microsoft\\Windows\\SendTo\\AndroPC.lnk")
+        return runCatching {
+            if (!enable) {
+                sendToLink.delete()
+                for (key in listOf(
+                    "HKCU\\Software\\Classes\\*\\shell\\AndroPC",
+                    "HKCU\\Software\\Classes\\Directory\\shell\\AndroPC",
+                )) {
+                    ProcessBuilder("reg", "delete", key, "/f").redirectErrorStream(true).start().waitFor(4, TimeUnit.SECONDS)
+                }
+                return true to "Removed AndroPC from Windows Explorer SendTo and right-click menu."
+            }
+
+            val exe = resolveExeForShell()
+                ?: return false to "Install/run the packaged AndroPC.exe first to register Explorer integration."
+            val exePath = exe.absolutePath
+
+            // 1. SendTo shortcut (%APPDATA%\Microsoft\Windows\SendTo\AndroPC.lnk)
+            sendToLink.parentFile?.mkdirs()
+            val psCmd = "\$ws = New-Object -ComObject WScript.Shell; \$sc = \$ws.CreateShortcut('${sendToLink.absolutePath.replace("'", "''")}'); \$sc.TargetPath = '${exePath.replace("'", "''")}'; \$sc.WorkingDirectory = '${exe.parentFile.absolutePath.replace("'", "''")}'; \$sc.IconLocation = '${exePath.replace("'", "''")},0'; \$sc.Description = 'Send via AndroPC'; \$sc.Save()"
+            ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psCmd)
+                .redirectErrorStream(true).start().waitFor(6, TimeUnit.SECONDS)
+
+            // 2. Per-user Explorer right-click menu ("Send via AndroPC" on files & folders, no UAC needed)
+            val cmdValue = "\"$exePath\" \"%1\""
+            for (baseKey in listOf(
+                "HKCU\\Software\\Classes\\*\\shell\\AndroPC",
+                "HKCU\\Software\\Classes\\Directory\\shell\\AndroPC",
+            )) {
+                ProcessBuilder("reg", "add", baseKey, "/ve", "/t", "REG_SZ", "/d", "Send via AndroPC", "/f")
+                    .redirectErrorStream(true).start().waitFor(3, TimeUnit.SECONDS)
+                ProcessBuilder("reg", "add", baseKey, "/v", "Icon", "/t", "REG_SZ", "/d", "$exePath,0", "/f")
+                    .redirectErrorStream(true).start().waitFor(3, TimeUnit.SECONDS)
+                ProcessBuilder("reg", "add", baseKey, "/v", "MultiSelectModel", "/t", "REG_SZ", "/d", "Player", "/f")
+                    .redirectErrorStream(true).start().waitFor(3, TimeUnit.SECONDS)
+                ProcessBuilder("reg", "add", "$baseKey\\command", "/ve", "/t", "REG_SZ", "/d", cmdValue, "/f")
+                    .redirectErrorStream(true).start().waitFor(3, TimeUnit.SECONDS)
+            }
+            true to "Added 'Send via AndroPC' (right-click -> Show more options & Send to)."
+        }.getOrElse { false to (it.message ?: "Failed to update Explorer menu") }
+    }
 }

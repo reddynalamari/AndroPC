@@ -110,9 +110,20 @@ namespace AndroPCBootstrap {
 
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
             string startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AndroPC");
+            string sendTo = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
             Directory.CreateDirectory(startMenu);
             CreateShortcut(Path.Combine(desktop, "AndroPC.lnk"), installedExe, appBinDir);
             CreateShortcut(Path.Combine(startMenu, "AndroPC.lnk"), installedExe, appBinDir);
+            CreateShortcut(Path.Combine(sendTo, "AndroPC.lnk"), installedExe, appBinDir);
+        }
+
+        private static string BuildForwardArgs(string[] args) {
+            var list = new System.Collections.Generic.List<string>();
+            foreach (var a in args) {
+                if (string.Equals(a, "--update", StringComparison.OrdinalIgnoreCase)) continue;
+                list.Add("\"" + a.Replace("\"", "\\\"") + "\"");
+            }
+            return string.Join(" ", list);
         }
 
         [STAThread]
@@ -124,6 +135,7 @@ namespace AndroPCBootstrap {
             foreach (var a in args) {
                 if (string.Equals(a, "--update", StringComparison.OrdinalIgnoreCase)) forceUpdate = true;
             }
+            string forwardArgs = BuildForwardArgs(args);
 
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string dataDir = Path.Combine(localApp, "AndroPC");
@@ -135,7 +147,7 @@ namespace AndroPCBootstrap {
             string installedVer = File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "";
 
             if (!forceUpdate && File.Exists(installedExe) && string.Equals(installedVer, embeddedVer, StringComparison.Ordinal)) {
-                Process.Start(new ProcessStartInfo(installedExe) { WorkingDirectory = appBinDir, UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(installedExe, forwardArgs) { WorkingDirectory = appBinDir, UseShellExecute = true });
                 return;
             }
 
@@ -194,7 +206,7 @@ namespace AndroPCBootstrap {
                 return;
             }
             if (File.Exists(installedExe)) {
-                Process.Start(new ProcessStartInfo(installedExe) { WorkingDirectory = appBinDir, UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(installedExe, forwardArgs) { WorkingDirectory = appBinDir, UseShellExecute = true });
             }
         }
     }

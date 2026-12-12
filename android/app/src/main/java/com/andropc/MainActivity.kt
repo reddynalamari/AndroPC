@@ -1,15 +1,21 @@
 package com.andropc
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -125,6 +131,16 @@ private fun MainShell() {
         val activity = ctx as? ComponentActivity ?: return@LaunchedEffect
         if (settings.keepAwake) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(showGuide) {
+        if (!showGuide && Build.VERSION.SDK_INT >= 33) {
+            val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
     }
 
     UpdatePrompt()
@@ -357,6 +373,82 @@ private fun MainShell() {
             dismissButton = {
                 TextButton(onClick = { engine.respondToOffer(offer.transferId, accept = false) }) {
                     Text("Decline")
+                }
+            },
+        )
+    }
+
+    // In-app popup for per-request remote phone search approval
+    engine.pendingSearchRequests.firstOrNull()?.let { req ->
+        AlertDialog(
+            onDismissRequest = { engine.respondToSearch(req.requestId, allow = false) },
+            title = { Text("${req.peer.deviceName} wants to search") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Search query: \"${req.query}\"",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Scope: ${req.scopeLabel}",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                    )
+                    Text(
+                        "Only filenames in this scope are returned. No file is transferred unless you also approve a download.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { engine.respondToSearch(req.requestId, allow = true) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusGreen, contentColor = Color.Black),
+                ) { Text("Allow Once", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { engine.respondToSearch(req.requestId, allow = false) }) {
+                    Text("Deny")
+                }
+            },
+        )
+    }
+
+    // In-app popup for per-request file download approval
+    engine.pendingPullRequests.firstOrNull()?.let { req ->
+        AlertDialog(
+            onDismissRequest = { engine.respondToPull(req.requestId, allow = false) },
+            title = { Text("${req.peer.deviceName} requests file(s)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${req.items.size} file(s) · ${SecurityUtils.formatBytes(req.totalBytes)}",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    req.items.take(4).forEach { item ->
+                        Text(
+                            "• ${item.relPath} (${SecurityUtils.formatBytes(item.size)})",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                        )
+                    }
+                    if (req.items.size > 4) {
+                        Text("… and ${req.items.size - 4} more", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { engine.respondToPull(req.requestId, allow = true) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusGreen, contentColor = Color.Black),
+                ) { Text("Allow Send", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { engine.respondToPull(req.requestId, allow = false) }) {
+                    Text("Deny")
                 }
             },
         )

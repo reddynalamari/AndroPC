@@ -1,11 +1,18 @@
 package com.andropc.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,6 +61,7 @@ import com.andropc.andropcApp
 import com.andropc.appSettings
 import com.andropc.crypto.CryptoIdentity
 import com.andropc.data.Accents
+import com.andropc.service.OfferNotifier
 
 @Composable
 fun SettingsScreen(
@@ -68,6 +76,40 @@ fun SettingsScreen(
     var showRotateConfirm by remember { mutableStateOf(false) }
     var showDeveloper by remember { mutableStateOf(initialDeveloperOpen) }
     var nameDraft by remember { mutableStateOf(s.deviceName) }
+    var searchEnabled by remember { mutableStateOf(s.remoteSearchEnabled) }
+    var searchScope by remember { mutableStateOf(s.remoteSearchScope) }
+    var searchTreeLabel by remember { mutableStateOf(s.remoteSearchTreeLabel) }
+
+    val pickSearchFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            val label = DocumentFile.fromTreeUri(ctx, treeUri)?.name ?: "Selected Folder"
+            s.remoteSearchTreeUri = treeUri.toString()
+            s.remoteSearchTreeLabel = label
+            s.remoteSearchScope = "folder"
+            searchTreeLabel = label
+            searchScope = "folder"
+            Toast.makeText(ctx, "Search folder set: $label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val requestMediaPerms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        val anyGranted = res.values.any { it }
+        Toast.makeText(
+            ctx,
+            if (anyGranted) "MediaStore access granted" else "Media permission denied — you can still pick a folder",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    val requestNotifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        Toast.makeText(ctx, if (granted) "Notifications enabled" else "Notifications denied", Toast.LENGTH_SHORT).show()
+    }
 
     if (showHistory) {
         VersionHistoryScreen(onBack = { showHistory = false })
@@ -126,6 +168,112 @@ fun SettingsScreen(
                     onClick = { showRotateConfirm = true },
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusRed),
                 ) { Text("Rotate Identity Keys") }
+            }
+        }
+
+        item {
+            SettingsCard("Remote Phone Search (from PC)") {
+                SettingRow(
+                    "Allow PC search requests",
+                    "OFF by default. Every search and every file download requires your manual Allow tap via notification or popup.",
+                    searchEnabled,
+                ) { enabled ->
+                    searchEnabled = enabled
+                    s.remoteSearchEnabled = enabled
+                }
+                if (searchEnabled) {
+                    Text(
+                        "Search Scope",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("folder" to "Picked Folder (Safest)", "mediastore" to "MediaStore Photos/DL").forEach { (key, label) ->
+                            val active = searchScope == key
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable {
+                                        searchScope = key
+                                        s.remoteSearchScope = key
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (active) Color.White else MaterialTheme.colorScheme.onSurface)
+                            }
+                        }
+                    }
+                    if (searchScope == "folder") {
+                        Text(
+                            if (searchTreeLabel.isNotBlank()) "Allowed folder: $searchTreeLabel"
+                            else "No folder selected yet — pick one explicit folder below.",
+                            fontSize = 12.sp,
+                            color = if (searchTreeLabel.isNotBlank()) StatusGreen else StatusOrange,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        OutlinedButton(
+                            onClick = { pickSearchFolder.launch(null) },
+                            modifier = Modifier.padding(top = 6.dp),
+                        ) { Text(if (searchTreeLabel.isNotBlank()) "Change Search Folder" else "Pick Search Folder") }
+                    } else {
+                        val hasMedia = if (Build.VERSION.SDK_INT >= 33) {
+                            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                                ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                        } else {
+                            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                        }
+                        Text(
+                            if (hasMedia) "MediaStore access ready (Photos, Videos & App Downloads)."
+                            else "Grant Photos & Videos access to search your MediaStore gallery from PC.",
+                            fontSize = 12.sp,
+                            color = if (hasMedia) StatusGreen else StatusOrange,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        if (!hasMedia) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        requestMediaPerms.launch(arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO))
+                                    } else {
+                                        requestMediaPerms.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
+                                    }
+                                },
+                                modifier = Modifier.padding(top = 6.dp),
+                            ) { Text("Grant Media Access") }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            SettingsCard("Status Bar & Xiaomi Dynamic Island") {
+                val islandStatus = OfferNotifier.hyperIslandStatus(ctx)
+                Text(
+                    islandStatus,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                )
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        Button(onClick = { requestNotifPerm.launch(Manifest.permission.POST_NOTIFICATIONS) }) {
+                            Text("Allow Notifications")
+                        }
+                    }
+                    OutlinedButton(onClick = {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                        }
+                        ctx.startActivity(intent)
+                    }) { Text("System Notification Settings") }
+                }
             }
         }
 

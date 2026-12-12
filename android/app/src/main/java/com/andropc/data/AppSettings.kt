@@ -65,6 +65,12 @@ class AppSettings(context: Context) {
     var askBeforeAccept by BoolPref("ask_before_accept", false)
     var autoCopyClipboard by BoolPref("auto_copy_clipboard", true)
 
+    // Remote phone search (strictly OFF by default; asks confirmation every request)
+    var remoteSearchEnabled by BoolPref("remote_search_enabled", false)
+    var remoteSearchScope by StringPref("remote_search_scope", "mediastore") // "mediastore" | "folder"
+    var remoteSearchTreeUri by StringPref("remote_search_tree_uri", "")
+    var remoteSearchTreeLabel by StringPref("remote_search_tree_label", "")
+
     // Updates
     var updateAuto by BoolPref("update_auto", true)
     var updateLastCheck by StringPref("update_last_check", "0")

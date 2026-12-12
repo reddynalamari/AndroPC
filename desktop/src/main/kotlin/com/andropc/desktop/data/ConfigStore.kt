@@ -24,6 +24,7 @@ data class AppConfig(
     val askBeforeAccept: Boolean = false,
     val autoCopyClipboard: Boolean = true,
     val updateAuto: Boolean = true,
+    val explorerContextMenu: Boolean = true,
 )
 
 data class TrustedDevice(
@@ -145,6 +146,7 @@ class ConfigStore(baseDir: File? = null) {
             askBeforeAccept = o.optBoolean("askBeforeAccept", def.askBeforeAccept),
             autoCopyClipboard = o.optBoolean("autoCopyClipboard", def.autoCopyClipboard),
             updateAuto = o.optBoolean("updateAuto", def.updateAuto),
+            explorerContextMenu = o.optBoolean("explorerContextMenu", def.explorerContextMenu),
         )
     }.getOrDefault(AppConfig())
 
@@ -157,6 +159,7 @@ class ConfigStore(baseDir: File? = null) {
             put("askBeforeAccept", c.askBeforeAccept)
             put("autoCopyClipboard", c.autoCopyClipboard)
             put("updateAuto", c.updateAuto)
+            put("explorerContextMenu", c.explorerContextMenu)
         }
         atomicWrite(configFile, o.toString(2))
     }

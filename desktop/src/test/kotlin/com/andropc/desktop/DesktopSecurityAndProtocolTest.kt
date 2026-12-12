@@ -96,4 +96,118 @@ class DesktopSecurityAndProtocolTest {
             server.stopServer()
         }
     }
+
+    @Test
+    fun searchPhoneAndPullFilesOverTlsLoopback() {
+        val phoneDir = tmp.newFolder("phone_sim")
+        val pcDir = tmp.newFolder("pc_cli")
+        val pcDl = tmp.newFolder("pc_dl")
+
+        val phoneId = CryptoIdentity.loadOrCreate(File(phoneDir, "id"))
+        val pcStore = ConfigStore(pcDir)
+        pcStore.updateConfig { it.copy(deviceName = "TestPC", downloadDir = pcDl.absolutePath) }
+        val pcId = CryptoIdentity.loadOrCreate(pcStore.identityDir)
+        val pcEngine = TransferEngine(pcStore, pcId)
+
+        val sharedKey = CryptoIdentity.deriveSharedKey("aa".repeat(32), "bb".repeat(32), pcId.certSha256, phoneId.certSha256)
+        val sslCtx = CryptoIdentity.createServerSslContext(phoneId)
+        val srvSock = sslCtx.serverSocketFactory.createServerSocket(0) as javax.net.ssl.SSLServerSocket
+        val port = srvSock.localPort
+        val payloadBytes = "Confidential invoice data 2026".toByteArray(Charsets.UTF_8)
+        val payloadSha = java.security.MessageDigest.getInstance("SHA-256").digest(payloadBytes)
+            .joinToString("") { "%02x".format(it) }
+
+        val serverThread = Thread {
+            repeat(2) {
+                val client = srvSock.accept() as javax.net.ssl.SSLSocket
+                client.use { s ->
+                    s.startHandshake()
+                    val input = java.io.DataInputStream(java.io.BufferedInputStream(s.inputStream))
+                    val out = java.io.BufferedOutputStream(s.outputStream)
+                    val nonce = CryptoIdentity.randomHex32()
+                    FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                        put("type", "CHALLENGE"); put("deviceId", phoneId.deviceId); put("nonce", nonce); put("certSha256", phoneId.certSha256)
+                    })
+                    val auth = FrameCodec.readFrame(input).header
+                    assertEquals("AUTH", auth.getString("type"))
+                    val srvHmac = CryptoIdentity.computeAuthHmac(
+                        sharedKey, "andropc-auth-s", nonce, phoneId.deviceId, pcId.deviceId, phoneId.certSha256, pcId.certSha256
+                    )
+                    FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                        put("type", "AUTH_OK"); put("hmac", srvHmac)
+                    })
+
+                    val req = FrameCodec.readFrame(input).header
+                    when (req.getString("type")) {
+                        "SEARCH_REQ" -> {
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "SEARCH_RESP")
+                                put("requestId", req.getString("requestId"))
+                                put("ok", true)
+                                put("scopeLabel", "Folder: Work")
+                                put("results", org.json.JSONArray().put(org.json.JSONObject().apply {
+                                    put("token", "tok-123")
+                                    put("name", "invoice.txt")
+                                    put("relPath", "Work/invoice.txt")
+                                    put("size", payloadBytes.size.toLong())
+                                    put("modifiedMs", 1700000000000L)
+                                    put("mime", "text/plain")
+                                }))
+                            })
+                        }
+                        "PULL_REQ" -> {
+                            val tid = req.getString("transferId")
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "PULL_ACCEPT")
+                                put("requestId", req.getString("requestId"))
+                                put("transferId", tid)
+                                put("files", org.json.JSONArray().put(org.json.JSONObject().apply {
+                                    put("index", 0); put("name", "invoice.txt"); put("relPath", "Work/invoice.txt"); put("size", payloadBytes.size.toLong())
+                                }))
+                            })
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "FILE_META"); put("transferId", tid); put("index", 0)
+                                put("name", "invoice.txt"); put("relPath", "Work/invoice.txt"); put("size", payloadBytes.size.toLong())
+                            })
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "FILE_CHUNK"); put("transferId", tid); put("index", 0); put("offset", 0L); put("size", payloadBytes.size)
+                            }, payload = payloadBytes, payloadLen = payloadBytes.size)
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "FILE_END"); put("transferId", tid); put("index", 0); put("sha256", payloadSha)
+                            })
+                            val ack = FrameCodec.readFrame(input).header
+                            assertTrue(ack.getBoolean("ok"))
+                            FrameCodec.writeFrame(out, org.json.JSONObject().apply {
+                                put("type", "TRANSFER_DONE"); put("transferId", tid); put("filesOk", 1)
+                            })
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val phoneDev = com.andropc.desktop.data.TrustedDevice(
+                deviceId = phoneId.deviceId,
+                deviceName = "Xiaomi 17",
+                platform = "android",
+                certSha256 = phoneId.certSha256,
+                sharedKeyHex = sharedKey,
+                lastIp = "127.0.0.1",
+                lastPort = port,
+            )
+            val (scope, results) = runBlocking { pcEngine.searchPhone(phoneDev, "invoice") }
+            assertEquals("Folder: Work", scope)
+            assertEquals(1, results.size)
+            assertEquals("tok-123", results[0].token)
+
+            runBlocking { pcEngine.pullFilesFromPhone(phoneDev, results) }
+            val saved = File(pcDl, "Work/invoice.txt")
+            assertTrue(saved.exists())
+            assertEquals("Confidential invoice data 2026", saved.readText())
+            serverThread.join(2000)
+        } finally {
+            runCatching { srvSock.close() }
+        }
+    }
 }

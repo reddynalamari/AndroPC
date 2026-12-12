@@ -18,20 +18,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.andropc.data.SecurityUtils
 import com.andropc.net.TransferEngine
 import com.andropc.service.TransferService
 import com.andropc.ui.AndroPCTheme
@@ -59,7 +61,6 @@ class ShareReceiverActivity : ComponentActivity() {
         val disc = app.discovery
 
         setContent {
-            val scope = rememberCoroutineScope()
             AndroPCTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Column(
@@ -72,9 +73,39 @@ class ShareReceiverActivity : ComponentActivity() {
                         Text(summary, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f))
 
                         if (sending) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                CircularProgressIndicator()
-                                Text("Encrypting and sending…")
+                            val prog = engine.activeProgress
+                            if (prog != null) {
+                                val pct = if (prog.totalBytes > 0L) ((prog.bytesDone * 100L) / prog.totalBytes).toInt().coerceIn(0, 100) else 0
+                                val ratio = if (prog.totalBytes > 0L) (prog.bytesDone.toFloat() / prog.totalBytes).coerceIn(0f, 1f) else 0f
+                                val speed = if (prog.speedBps > 1.0) " · ${SecurityUtils.formatBytes(prog.speedBps.toLong())}/s" else ""
+                                val eta = if (prog.status == "active" && prog.speedBps > 1024.0 && prog.totalBytes > prog.bytesDone) {
+                                    val sec = ((prog.totalBytes - prog.bytesDone) / prog.speedBps).toLong().coerceAtLeast(1L)
+                                    if (sec < 60) " · ~${sec}s left" else " · ~${sec / 60}m ${sec % 60}s left"
+                                } else ""
+                                Text(
+                                    "${prog.currentFile.ifEmpty { "Connecting…" }} ($pct%$speed$eta)",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    "File ${prog.fileIndex}/${prog.fileCount} · ${SecurityUtils.formatBytes(prog.bytesDone)} / ${SecurityUtils.formatBytes(prog.totalBytes)}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                )
+                                OutlinedButton(
+                                    onClick = { engine.cancelTransfer(prog.transferId) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("Cancel Transfer") }
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    CircularProgressIndicator()
+                                    Text("Staging files & connecting…")
+                                }
+                            }
+                            Button(onClick = { finish() }, modifier = Modifier.fillMaxWidth()) {
+                                Text("Continue in Background (Status Bar)")
                             }
                         } else if (store.devices.isEmpty()) {
                             Text("No paired PCs yet. Open AndroPC and scan your PC's QR code first.")
@@ -95,7 +126,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                         .clickable {
                                             sending = true
                                             TransferService.ensureStarted(this@ShareReceiverActivity)
-                                            scope.launch {
+                                            app.appScope.launch {
                                                 try {
                                                     if (uris.isNotEmpty()) {
                                                         val items = withContext(Dispatchers.IO) {
@@ -105,11 +136,15 @@ class ShareReceiverActivity : ComponentActivity() {
                                                     } else if (!sharedText.isNullOrBlank()) {
                                                         engine.sendClipboard(target, sharedText)
                                                     }
-                                                    Toast.makeText(this@ShareReceiverActivity, "Sent to ${target.deviceName}", Toast.LENGTH_SHORT).show()
-                                                    finish()
+                                                    if (!isFinishing && !isDestroyed) {
+                                                        Toast.makeText(this@ShareReceiverActivity, "Sent to ${target.deviceName}", Toast.LENGTH_SHORT).show()
+                                                        finish()
+                                                    }
                                                 } catch (e: Exception) {
                                                     sending = false
-                                                    Toast.makeText(this@ShareReceiverActivity, e.message ?: "Send failed", Toast.LENGTH_LONG).show()
+                                                    if (!isFinishing && !isDestroyed) {
+                                                        Toast.makeText(this@ShareReceiverActivity, e.message ?: "Send failed", Toast.LENGTH_LONG).show()
+                                                    }
                                                 }
                                             }
                                         }

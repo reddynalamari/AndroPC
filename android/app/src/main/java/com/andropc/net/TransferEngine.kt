@@ -1,10 +1,12 @@
 package com.andropc.net
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -77,6 +79,52 @@ data class StagedAndroidItem(
     val mime: String,
 )
 
+data class SearchResultItem(
+    val token: String,
+    val name: String,
+    val relPath: String,
+    val size: Long,
+    val modifiedMs: Long,
+    val mime: String,
+)
+
+data class PendingSearchRequest(
+    val requestId: String,
+    val peer: TrustedDevice,
+    val query: String,
+    val scopeLabel: String,
+    private val decision: CompletableDeferred<Boolean>,
+) {
+    fun respond(allow: Boolean) {
+        if (!decision.isCompleted) decision.complete(allow)
+    }
+}
+
+data class PendingPullRequest(
+    val requestId: String,
+    val transferId: String,
+    val peer: TrustedDevice,
+    val items: List<SearchResultItem>,
+    val totalBytes: Long,
+    private val decision: CompletableDeferred<Boolean>,
+) {
+    fun respond(allow: Boolean) {
+        if (!decision.isCompleted) decision.complete(allow)
+    }
+}
+
+private data class ScopedSearchEntry(
+    val token: String,
+    val deviceId: String,
+    val uri: Uri,
+    val name: String,
+    val relPath: String,
+    val size: Long,
+    val modifiedMs: Long,
+    val mime: String,
+    val expiresAtMs: Long,
+)
+
 class TransferEngine(
     private val context: Context,
     private val settings: AppSettings,
@@ -86,6 +134,10 @@ class TransferEngine(
     private val onTransferNotification: (TransferProgress) -> Unit = {},
     private val onIncomingOffer: (IncomingOffer) -> Unit = {},
     private val onOfferResolved: (String) -> Unit = {},
+    private val onSearchRequest: (PendingSearchRequest) -> Unit = {},
+    private val onSearchResolved: (String) -> Unit = {},
+    private val onPullRequest: (PendingPullRequest) -> Unit = {},
+    private val onPullResolved: (String) -> Unit = {},
 ) {
     var listenPort: Int by mutableStateOf(ProtocolConstants.TRANSFER_PORT)
         private set
@@ -94,6 +146,12 @@ class TransferEngine(
         private set
 
     var pendingOffers: List<IncomingOffer> by mutableStateOf(emptyList())
+        private set
+
+    var pendingSearchRequests: List<PendingSearchRequest> by mutableStateOf(emptyList())
+        private set
+
+    var pendingPullRequests: List<PendingPullRequest> by mutableStateOf(emptyList())
         private set
 
     var pairingPin: String? by mutableStateOf(null)
@@ -125,11 +183,24 @@ class TransferEngine(
         onOfferResolved(transferId)
     }
 
+    fun respondToSearch(requestId: String, allow: Boolean) {
+        val req = pendingSearchRequests.firstOrNull { it.requestId == requestId } ?: return
+        req.respond(allow)
+        onSearchResolved(requestId)
+    }
+
+    fun respondToPull(requestId: String, allow: Boolean) {
+        val req = pendingPullRequests.firstOrNull { it.requestId == requestId } ?: return
+        req.respond(allow)
+        onPullResolved(requestId)
+    }
+
     private val running = AtomicBoolean(false)
     private var serverSocket: SSLServerSocket? = null
     private val rateLimiter = PairingRateLimiter()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val activeSendCancel = AtomicBoolean(false)
+    private val searchTokenCache = ConcurrentHashMap<String, ScopedSearchEntry>()
     private val logBuf = ArrayDeque<String>()
 
     @Synchronized
@@ -295,6 +366,14 @@ class TransferEngine(
                         "TRANSFER_OFFER" -> {
                             val dev = authedDevice ?: break
                             handleServerTransfer(input, out, dev, hdr)
+                        }
+                        "SEARCH_REQ" -> {
+                            val dev = authedDevice ?: break
+                            handleServerSearch(out, dev, hdr)
+                        }
+                        "PULL_REQ" -> {
+                            val dev = authedDevice ?: break
+                            handleServerPull(input, out, dev, hdr)
                         }
                         else -> {
                             FrameCodec.writeFrame(
@@ -1014,13 +1093,13 @@ class TransferEngine(
                     put("type", "TRANSFER_DONE"); put("transferId", transferId); put("filesOk", items.size)
                 })
                 val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
-                emitProgress(
-                    TransferProgress(
-                        transferId, "sending", device.deviceName, "Sent ${items.size} file(s)",
-                        items.size, items.size, totalBytes, totalBytes,
-                        bytesSentTotal / elapsedSec, "completed"
-                    )
-                )
+        emitProgress(
+            TransferProgress(
+                transferId, "sending", device.deviceName, "Sent ${items.size} file(s)",
+                items.size, items.size, totalBytes, totalBytes,
+                bytesSentTotal / elapsedSec, "completed"
+            )
+        )
             }
         } catch (e: Exception) {
             emitProgress(
@@ -1032,6 +1111,438 @@ class TransferEngine(
                 )
             )
             throw e
+        }
+    }
+
+    private fun handleServerSearch(
+        out: BufferedOutputStream,
+        dev: TrustedDevice,
+        hdr: JSONObject,
+    ) {
+        val requestId = hdr.optString("requestId", UUID.randomUUID().toString())
+        val query = hdr.optString("query", "").trim().take(120)
+        val maxResults = hdr.optInt("maxResults", 60).coerceIn(1, 100)
+
+        fun sendError(msg: String) {
+            FrameCodec.writeFrame(out, JSONObject().apply {
+                put("type", "SEARCH_RESP")
+                put("requestId", requestId)
+                put("ok", false)
+                put("error", msg)
+            })
+        }
+
+        if (!settings.remoteSearchEnabled) {
+            appendLog("Blocked search from ${dev.deviceName} (remote search is OFF)")
+            sendError("Remote phone search is OFF on ${settings.deviceName}. Enable it in Settings first.")
+            return
+        }
+        if (query.isBlank()) {
+            sendError("Enter a filename or keyword to search.")
+            return
+        }
+
+        val scope = settings.remoteSearchScope
+        val scopeLabel: String
+        if (scope == "folder") {
+            val treeStr = settings.remoteSearchTreeUri
+            if (treeStr.isBlank()) {
+                sendError("No search folder picked on ${settings.deviceName}. Pick one in Settings.")
+                return
+            }
+            val treeUri = runCatching { Uri.parse(treeStr) }.getOrNull()
+            val root = treeUri?.let { runCatching { DocumentFile.fromTreeUri(context, it) }.getOrNull() }
+            if (root == null || !root.canRead()) {
+                sendError("Search folder access expired on ${settings.deviceName}. Re-pick the folder in Settings.")
+                return
+            }
+            scopeLabel = "Folder: ${settings.remoteSearchTreeLabel.ifBlank { root.name ?: "Selected Folder" }}"
+        } else {
+            scopeLabel = "MediaStore (Photos, Videos & Downloads)"
+        }
+
+        // Strict per-request manual confirmation on phone (never cached across requests)
+        val deferred = CompletableDeferred<Boolean>()
+        val req = PendingSearchRequest(requestId, dev, query, scopeLabel, deferred)
+        pendingSearchRequests = pendingSearchRequests + req
+        onSearchRequest(req)
+        val allowed = runCatching {
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeout(60_000L) { deferred.await() }
+            }
+        }.getOrDefault(false)
+        pendingSearchRequests = pendingSearchRequests.filterNot { it.requestId == requestId }
+        onSearchResolved(requestId)
+
+        if (!allowed) {
+            appendLog("Denied search '$query' from ${dev.deviceName}")
+            sendError("Search request was denied or timed out on ${settings.deviceName}.")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        searchTokenCache.entries.removeIf { it.value.expiresAtMs <= now }
+        if (searchTokenCache.size > 600) {
+            searchTokenCache.clear()
+        }
+
+        val found = runCatching { searchInConfiguredScope(query, maxResults) }.getOrElse { emptyList() }
+        val resultsArr = JSONArray()
+        for (item in found) {
+            val token = CryptoIdentity.randomHex32()
+            searchTokenCache[token] = ScopedSearchEntry(
+                token = token,
+                deviceId = dev.deviceId,
+                uri = item.uri,
+                name = item.name,
+                relPath = item.relPath,
+                size = item.size,
+                modifiedMs = item.modifiedMs,
+                mime = item.mime,
+                expiresAtMs = now + 10 * 60_000L,
+            )
+            resultsArr.put(JSONObject().apply {
+                put("token", token)
+                put("name", item.name)
+                put("relPath", item.relPath)
+                put("size", item.size)
+                put("modifiedMs", item.modifiedMs)
+                put("mime", item.mime)
+            })
+        }
+        appendLog("Allowed search '$query' from ${dev.deviceName} (${found.size} match(es))")
+        FrameCodec.writeFrame(out, JSONObject().apply {
+            put("type", "SEARCH_RESP")
+            put("requestId", requestId)
+            put("ok", true)
+            put("scopeLabel", scopeLabel)
+            put("results", resultsArr)
+        })
+    }
+
+    private data class ScopedFound(
+        val uri: Uri,
+        val name: String,
+        val relPath: String,
+        val size: Long,
+        val modifiedMs: Long,
+        val mime: String,
+    )
+
+    private fun searchInConfiguredScope(query: String, maxResults: Int): List<ScopedFound> {
+        val needle = query.trim().lowercase(Locale.ROOT)
+        if (needle.isEmpty()) return emptyList()
+        if (settings.remoteSearchScope == "folder") {
+            val treeStr = settings.remoteSearchTreeUri
+            if (treeStr.isBlank()) return emptyList()
+            val treeUri = Uri.parse(treeStr)
+            return searchDocumentTree(treeUri, needle, maxResults)
+        }
+        return searchMediaStore(needle, maxResults)
+    }
+
+    private fun searchDocumentTree(treeUri: Uri, needle: String, maxResults: Int): List<ScopedFound> {
+        val out = mutableListOf<ScopedFound>()
+        val cr = context.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootLabel = settings.remoteSearchTreeLabel.ifBlank {
+            DocumentFile.fromTreeUri(context, treeUri)?.name ?: "Folder"
+        }
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.addLast(rootDocId to rootLabel)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        var visited = 0
+        val deadlineMs = System.currentTimeMillis() + 8_000L
+
+        while (queue.isNotEmpty() && out.size < maxResults && visited < 6000 && System.currentTimeMillis() < deadlineMs) {
+            val (dirDocId, prefix) = queue.removeFirst()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            runCatching {
+                cr.query(childrenUri, projection, null, null, null)?.use { c ->
+                    val idCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    while (c.moveToNext() && out.size < maxResults && visited < 6000) {
+                        visited++
+                        val docId = if (idCol >= 0) c.getString(idCol) else continue
+                        val name = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol) else continue
+                        if (name.startsWith(".")) continue
+                        val mime = if (mimeCol >= 0 && !c.isNull(mimeCol)) c.getString(mimeCol) else "application/octet-stream"
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            queue.addLast(docId to "$prefix/$name")
+                        } else {
+                            val rel = "$prefix/$name"
+                            if (name.lowercase(Locale.ROOT).contains(needle) || rel.lowercase(Locale.ROOT).contains(needle)) {
+                                val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
+                                val mod = if (modCol >= 0 && !c.isNull(modCol)) c.getLong(modCol).coerceAtLeast(0L) else 0L
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                out.add(ScopedFound(docUri, name, rel, size, mod, mime))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun searchMediaStore(needle: String, maxResults: Int): List<ScopedFound> {
+        val out = mutableListOf<ScopedFound>()
+        val seen = HashSet<String>()
+        val cr = context.contentResolver
+        val collections = buildList {
+            add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures")
+            add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Videos")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Downloads.EXTERNAL_CONTENT_URI to "Downloads")
+            }
+        }
+        val sqlSafe = needle.replace("\\", "").replace("%", "").replace("_", "")
+        val selection = if (sqlSafe.isNotEmpty()) "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?" else null
+        val selectionArgs = if (sqlSafe.isNotEmpty()) arrayOf("%$sqlSafe%") else null
+
+        for ((baseUri, fallbackFolder) in collections) {
+            if (out.size >= maxResults) break
+            val projection = buildList {
+                add(MediaStore.MediaColumns._ID)
+                add(MediaStore.MediaColumns.DISPLAY_NAME)
+                add(MediaStore.MediaColumns.SIZE)
+                add(MediaStore.MediaColumns.DATE_MODIFIED)
+                add(MediaStore.MediaColumns.MIME_TYPE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                }
+            }.toTypedArray()
+
+            runCatching {
+                cr.query(baseUri, projection, selection, selectionArgs, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")?.use { c ->
+                    val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val modCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val mimeCol = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    } else -1
+
+                    while (c.moveToNext() && out.size < maxResults) {
+                        val id = if (idCol >= 0) c.getLong(idCol) else continue
+                        val name = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol) else continue
+                        val relDir = if (relCol >= 0 && !c.isNull(relCol)) c.getString(relCol).trimEnd('/') else fallbackFolder
+                        val rel = if (relDir.isNotEmpty()) "$relDir/$name" else name
+                        if (!name.lowercase(Locale.ROOT).contains(needle) && !rel.lowercase(Locale.ROOT).contains(needle)) {
+                            continue
+                        }
+                        val uri = ContentUris.withAppendedId(baseUri, id)
+                        if (!seen.add(uri.toString())) continue
+                        val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
+                        val modSec = if (modCol >= 0 && !c.isNull(modCol)) c.getLong(modCol).coerceAtLeast(0L) else 0L
+                        val mime = if (mimeCol >= 0 && !c.isNull(mimeCol)) c.getString(mimeCol) else "application/octet-stream"
+                        out.add(ScopedFound(uri, name, rel, size, modSec * 1000L, mime))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun handleServerPull(
+        input: DataInputStream,
+        out: BufferedOutputStream,
+        dev: TrustedDevice,
+        hdr: JSONObject,
+    ) {
+        val requestId = hdr.optString("requestId", UUID.randomUUID().toString())
+        val transferId = hdr.optString("transferId", UUID.randomUUID().toString())
+
+        fun sendDenied(reason: String) {
+            FrameCodec.writeFrame(out, JSONObject().apply {
+                put("type", "PULL_DENIED")
+                put("requestId", requestId)
+                put("transferId", transferId)
+                put("reason", reason)
+            })
+        }
+
+        if (!settings.remoteSearchEnabled) {
+            sendDenied("Remote phone search is OFF on ${settings.deviceName}.")
+            return
+        }
+
+        val tokensArr = hdr.optJSONArray("tokens")
+        if (tokensArr == null || tokensArr.length() == 0) {
+            sendDenied("No files requested.")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val entries = mutableListOf<ScopedSearchEntry>()
+        val count = tokensArr.length().coerceAtMost(100)
+        for (i in 0 until count) {
+            val tok = tokensArr.optString(i, "")
+            val entry = searchTokenCache[tok]
+            if (entry == null || entry.deviceId != dev.deviceId || entry.expiresAtMs <= now) {
+                sendDenied("Search link expired or unauthorized. Please search again.")
+                return
+            }
+            entries.add(entry)
+        }
+
+        val totalBytes = entries.sumOf { it.size }
+        val resultItems = entries.map {
+            SearchResultItem(it.token, it.name, it.relPath, it.size, it.modifiedMs, it.mime)
+        }
+
+        // Strict per-request confirmation before sending any file
+        val deferred = CompletableDeferred<Boolean>()
+        val pullReq = PendingPullRequest(requestId, transferId, dev, resultItems, totalBytes, deferred)
+        pendingPullRequests = pendingPullRequests + pullReq
+        onPullRequest(pullReq)
+        val allowed = runCatching {
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeout(60_000L) { deferred.await() }
+            }
+        }.getOrDefault(false)
+        pendingPullRequests = pendingPullRequests.filterNot { it.requestId == requestId }
+        onPullResolved(requestId)
+
+        if (!allowed) {
+            appendLog("Denied download of ${entries.size} file(s) to ${dev.deviceName}")
+            sendDenied("Download request was denied or timed out on ${settings.deviceName}.")
+            return
+        }
+
+        val filesArr = JSONArray()
+        entries.forEachIndexed { idx, entry ->
+            filesArr.put(JSONObject().apply {
+                put("index", idx)
+                put("name", entry.name)
+                put("relPath", entry.relPath)
+                put("size", entry.size)
+            })
+        }
+        FrameCodec.writeFrame(out, JSONObject().apply {
+            put("type", "PULL_ACCEPT")
+            put("requestId", requestId)
+            put("transferId", transferId)
+            put("files", filesArr)
+        })
+
+        activeSendCancel.set(false)
+        cancelledIds.remove(transferId)
+        var bytesSentTotal = 0L
+        val startNs = System.nanoTime()
+        try {
+            val buf = ByteArray(ProtocolConstants.CHUNK_SIZE)
+            for ((idx, entry) in entries.withIndex()) {
+                if (activeSendCancel.get() || cancelledIds.contains(transferId)) {
+                    FrameCodec.writeFrame(out, JSONObject().apply {
+                        put("type", "TRANSFER_CANCEL"); put("transferId", transferId); put("reason", "Cancelled")
+                    })
+                    throw IOException("Cancelled")
+                }
+                FrameCodec.writeFrame(out, JSONObject().apply {
+                    put("type", "FILE_META")
+                    put("transferId", transferId)
+                    put("index", idx)
+                    put("name", entry.name)
+                    put("relPath", entry.relPath)
+                    put("size", entry.size)
+                })
+
+                val hasher = MessageDigest.getInstance("SHA-256")
+                var offset = 0L
+                context.contentResolver.openInputStream(entry.uri)?.use { stream ->
+                    while (true) {
+                        if (activeSendCancel.get() || cancelledIds.contains(transferId)) {
+                            FrameCodec.writeFrame(out, JSONObject().apply {
+                                put("type", "TRANSFER_CANCEL"); put("transferId", transferId); put("reason", "Cancelled")
+                            })
+                            throw IOException("Cancelled")
+                        }
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        hasher.update(buf, 0, read)
+                        FrameCodec.writeFrame(
+                            out,
+                            JSONObject().apply {
+                                put("type", "FILE_CHUNK")
+                                put("transferId", transferId)
+                                put("index", idx)
+                                put("offset", offset)
+                                put("size", read)
+                            },
+                            payload = buf,
+                            payloadLen = read,
+                        )
+                        offset += read
+                        bytesSentTotal += read
+                        val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
+                        emitProgress(
+                            TransferProgress(
+                                transferId, "sending", dev.deviceName, entry.name,
+                                idx + 1, entries.size, bytesSentTotal, totalBytes,
+                                bytesSentTotal / elapsedSec, "active"
+                            )
+                        )
+                    }
+                } ?: throw IOException("Cannot read ${entry.name}")
+
+                FrameCodec.writeFrame(out, JSONObject().apply {
+                    put("type", "FILE_END")
+                    put("transferId", transferId)
+                    put("index", idx)
+                    put("sha256", hasher.digest().toHexLower())
+                })
+                val ack = FrameCodec.readFrame(input).header
+                if (ack.optString("type") != "FILE_ACK" || !ack.optBoolean("ok", false)) {
+                    throw IOException(ack.optString("error", "${dev.deviceName} rejected ${entry.name}"))
+                }
+                store.addHistory(
+                    HistoryEntry(
+                        entryId = "$transferId-$idx",
+                        direction = "sent",
+                        kind = "file",
+                        peerName = dev.deviceName,
+                        title = entry.name,
+                        detail = "${SecurityUtils.formatBytes(entry.size)} · Pulled via search",
+                        uriOrPath = entry.uri.toString(),
+                    )
+                )
+            }
+
+            FrameCodec.writeFrame(out, JSONObject().apply {
+                put("type", "TRANSFER_DONE"); put("transferId", transferId); put("filesOk", entries.size)
+            })
+            val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
+            emitProgress(
+                TransferProgress(
+                    transferId, "sending", dev.deviceName, "Sent ${entries.size} file(s)",
+                    entries.size, entries.size, totalBytes, totalBytes,
+                    bytesSentTotal / elapsedSec, "completed"
+                )
+            )
+            appendLog("Sent ${entries.size} searched file(s) to ${dev.deviceName}")
+        } catch (e: Exception) {
+            val isCancel = activeSendCancel.get() || cancelledIds.contains(transferId)
+            emitProgress(
+                TransferProgress(
+                    transferId, "sending", dev.deviceName, "", 0, entries.size,
+                    bytesSentTotal, totalBytes, 0.0,
+                    if (isCancel) "cancelled" else "failed",
+                    e.message ?: "Send failed"
+                )
+            )
+        } finally {
+            cancelledIds.remove(transferId)
         }
     }
 

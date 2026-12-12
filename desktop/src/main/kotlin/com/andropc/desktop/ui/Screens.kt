@@ -28,12 +28,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -81,6 +84,7 @@ import com.andropc.desktop.net.AppInfo
 import com.andropc.desktop.net.DiscoveryService
 import com.andropc.desktop.net.FrameCodec
 import com.andropc.desktop.net.IncomingOffer
+import com.andropc.desktop.net.RemoteSearchResult
 import com.andropc.desktop.net.StagedFile
 import com.andropc.desktop.net.TransferEngine
 import com.andropc.desktop.net.TransferProgress
@@ -495,7 +499,7 @@ fun SendReceiveScreen(state: DesktopState) {
 }
 
 @Composable
-private fun TransferProgressCard(
+fun TransferProgressCard(
     p: TransferProgress,
     onCancel: () -> Unit,
     onDismiss: () -> Unit,
@@ -513,8 +517,10 @@ private fun TransferProgressCard(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val dir = if (p.direction == "sending") "Sending to" else "Receiving from"
+            val pct = if (p.totalBytes > 0L) ((p.bytesDone * 100L) / p.totalBytes).toInt().coerceIn(0, 100) else 0
+            val pctTag = if (p.status == "active" && p.totalBytes > 0L) " · $pct%" else ""
             Text(
-                "$dir ${p.peerName}  ·  ${p.status.replace('_', ' ').replaceFirstChar { it.uppercase() }}",
+                "$dir ${p.peerName}  ·  ${p.status.replace('_', ' ').replaceFirstChar { it.uppercase() }}$pctTag",
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -537,13 +543,280 @@ private fun TransferProgressCard(
         }
         LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
         val speed = if (p.speedBps > 1.0) " · ${SecurityUtils.formatBytes(p.speedBps.toLong())}/s" else ""
+        val eta = if (p.status == "active" && p.speedBps > 1024.0 && p.totalBytes > p.bytesDone) {
+            val sec = ((p.totalBytes - p.bytesDone) / p.speedBps).toLong().coerceAtLeast(1L)
+            if (sec < 60) " · ~${sec}s left" else " · ~${sec / 60}m ${sec % 60}s left"
+        } else ""
         Text(
             p.error.ifEmpty {
-                "${p.currentFile} (${p.fileIndex}/${p.fileCount}) · ${SecurityUtils.formatBytes(p.bytesDone)} / ${SecurityUtils.formatBytes(p.totalBytes)}$speed"
+                "${p.currentFile} (${p.fileIndex}/${p.fileCount}) · ${SecurityUtils.formatBytes(p.bytesDone)} / ${SecurityUtils.formatBytes(p.totalBytes)}$speed$eta"
             },
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
         )
+    }
+}
+
+@Composable
+fun SearchPhoneScreen(state: DesktopState) {
+    val scope = rememberCoroutineScope()
+    val engine = state.engine
+    val target = state.selectedDevice()
+    val live = target?.let { t -> state.discovery.peers.firstOrNull { it.deviceId == t.deviceId } }
+
+    var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var pulling by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var scopeLabel by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<RemoteSearchResult>>(emptyList()) }
+    var selectedTokens by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    fun runSearch() {
+        val dev = state.selectedDevice() ?: return
+        val q = query.trim()
+        if (q.isEmpty() || searching) return
+        searching = true
+        errorMsg = null
+        results = emptyList()
+        selectedTokens = emptySet()
+        scope.launch {
+            runCatching { engine.searchPhone(dev, q) }
+                .onSuccess { (label, list) ->
+                    scopeLabel = label
+                    results = list
+                }
+                .onFailure {
+                    errorMsg = it.message ?: "Search failed or denied"
+                }
+            searching = false
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column {
+            Text("Search Phone Files", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "Zero-trust remote search: OFF by default on your phone. Every search and every download asks for manual approval on your phone.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+            )
+        }
+
+        // Security & Target status card
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(Icons.Rounded.Security, null, tint = StatusGreen)
+            Column(Modifier.weight(1f)) {
+                if (target == null) {
+                    Text("No paired phone yet", fontWeight = FontWeight.SemiBold, color = StatusOrange)
+                    Text("Pair your phone in Devices & Pairing first.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (live != null) StatusGreen else StatusOrange))
+                        Text("Target: ${target.deviceName}", fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        "On your phone: Settings → Remote Phone Search must be ON and scoped to a picked folder or MediaStore.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                    )
+                }
+            }
+        }
+
+        // Search Bar
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it.take(120) },
+                placeholder = { Text("Search filename or keyword (e.g. invoice, pdf, IMG_2026)…") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                enabled = target != null && query.isNotBlank() && !searching,
+                onClick = { runSearch() },
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (searching) "Waiting…" else "Ask Phone")
+            }
+        }
+
+        if (searching && target != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(22.dp))
+                Column {
+                    Text("Waiting for approval on ${target.deviceName}…", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        "Tap 'Allow Once' on your phone's notification or in-app popup (expires in 60s).",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    )
+                }
+            }
+        }
+
+        errorMsg?.let { err ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(StatusOrange.copy(alpha = 0.12f))
+                    .border(1.dp, StatusOrange.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Rounded.Warning, null, tint = StatusOrange)
+                Text(err, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+
+        // Results
+        if (scopeLabel.isNotEmpty() && !searching) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${results.size} match(es) in $scopeLabel", fontWeight = FontWeight.SemiBold)
+                    if (results.isNotEmpty()) {
+                        Text("Links expire in 10 minutes. Downloading still requires phone confirmation.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                }
+                if (results.isNotEmpty()) {
+                    TextButton(onClick = {
+                        selectedTokens = if (selectedTokens.size == results.size) emptySet() else results.mapTo(HashSet()) { it.token }
+                    }) {
+                        Text(if (selectedTokens.size == results.size) "Clear Selection" else "Select All")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        enabled = selectedTokens.isNotEmpty() && !pulling && target != null,
+                        onClick = {
+                            val dev = state.selectedDevice() ?: return@Button
+                            val chosen = results.filter { it.token in selectedTokens }
+                            if (chosen.isEmpty()) return@Button
+                            pulling = true
+                            errorMsg = null
+                            scope.launch {
+                                runCatching { engine.pullFilesFromPhone(dev, chosen) }
+                                    .onSuccess { state.notify("Downloaded ${chosen.size} file(s) from ${dev.deviceName}") }
+                                    .onFailure { errorMsg = it.message ?: "Download failed or denied" }
+                                pulling = false
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusGreen, contentColor = Color.Black),
+                    ) {
+                        Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Download (${selectedTokens.size})", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            if (results.isEmpty() && errorMsg == null) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(18.dp),
+                ) {
+                    Text("No matching files found in $scopeLabel.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+                }
+            } else {
+                results.forEach { item ->
+                    val checked = item.token in selectedTokens
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
+                            .clickable {
+                                selectedTokens = if (checked) selectedTokens - item.token else selectedTokens + item.token
+                            }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { c ->
+                                selectedTokens = if (c) selectedTokens + item.token else selectedTokens - item.token
+                            },
+                        )
+                        Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${item.relPath}  ·  ${SecurityUtils.formatBytes(item.size)}",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                            )
+                        }
+                        OutlinedButton(
+                            enabled = !pulling && target != null,
+                            onClick = {
+                                val dev = state.selectedDevice() ?: return@OutlinedButton
+                                pulling = true
+                                errorMsg = null
+                                scope.launch {
+                                    runCatching { engine.pullFilesFromPhone(dev, listOf(item)) }
+                                        .onSuccess { state.notify("Downloaded ${item.name} from ${dev.deviceName}") }
+                                        .onFailure { errorMsg = it.message ?: "Download failed or denied" }
+                                    pulling = false
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Get")
+                        }
+                    }
+                }
+            }
+        }
+
+        engine.activeProgress?.let { prog ->
+            TransferProgressCard(
+                p = prog,
+                onCancel = { engine.cancelTransfer(prog.transferId) },
+                onDismiss = { engine.dismissProgress() },
+            )
+        }
     }
 }
 
@@ -958,6 +1231,13 @@ fun SettingsScreen(state: DesktopState) {
             }
             SettingToggle("Automatically copy incoming clipboard text", cfg.autoCopyClipboard) { v ->
                 state.store.updateConfig { it.copy(autoCopyClipboard = v) }
+            }
+            SettingToggle("Show 'Send via AndroPC' in Windows Explorer right-click & Send to", cfg.explorerContextMenu) { v ->
+                state.store.updateConfig { it.copy(explorerContextMenu = v) }
+                scope.launch {
+                    val (_, msg) = withContext(Dispatchers.IO) { WindowsIntegration.setExplorerMenuRegistered(v) }
+                    state.notify(msg)
+                }
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = {

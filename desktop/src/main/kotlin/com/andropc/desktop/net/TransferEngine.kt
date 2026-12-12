@@ -74,6 +74,15 @@ data class StagedFile(
     val size: Long,
 )
 
+data class RemoteSearchResult(
+    val token: String,
+    val name: String,
+    val relPath: String,
+    val size: Long,
+    val modifiedMs: Long,
+    val mime: String,
+)
+
 class TransferEngine(
     private val store: ConfigStore,
     var identity: DeviceIdentity,
@@ -955,6 +964,209 @@ class TransferEngine(
                 e.message ?: "Send failed"
             )
             throw e
+        }
+    }
+
+    suspend fun searchPhone(
+        device: TrustedDevice,
+        query: String,
+        maxResults: Int = 60,
+    ): Pair<String, List<RemoteSearchResult>> = withContext(Dispatchers.IO) {
+        val clean = query.trim().take(120)
+        if (clean.isEmpty()) throw IOException("Enter a search keyword.")
+        val requestId = UUID.randomUUID().toString()
+        val (sock, input, out) = openAuthenticatedClient(device)
+        sock.use {
+            FrameCodec.writeFrame(out, JSONObject().apply {
+                put("type", "SEARCH_REQ")
+                put("requestId", requestId)
+                put("query", clean)
+                put("maxResults", maxResults.coerceIn(1, 100))
+            })
+            val resp = FrameCodec.readFrame(input).header
+            if (resp.optString("type") != "SEARCH_RESP") {
+                throw ProtocolException("Unexpected response to SEARCH_REQ")
+            }
+            if (!resp.optBoolean("ok", false)) {
+                throw IOException(resp.optString("error", "Search denied by phone"))
+            }
+            val scopeLabel = resp.optString("scopeLabel", "Phone")
+            val arr = resp.optJSONArray("results") ?: JSONArray()
+            val outList = mutableListOf<RemoteSearchResult>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val token = o.optString("token", "")
+                if (token.isEmpty()) continue
+                outList.add(
+                    RemoteSearchResult(
+                        token = token,
+                        name = o.optString("name", "file"),
+                        relPath = o.optString("relPath", o.optString("name", "file")),
+                        size = o.optLong("size", 0L).coerceAtLeast(0L),
+                        modifiedMs = o.optLong("modifiedMs", 0L),
+                        mime = o.optString("mime", "application/octet-stream"),
+                    )
+                )
+            }
+            appendLog("Phone search '$clean' on ${device.deviceName}: ${outList.size} result(s)")
+            scopeLabel to outList
+        }
+    }
+
+    suspend fun pullFilesFromPhone(
+        device: TrustedDevice,
+        items: List<RemoteSearchResult>,
+    ) = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext
+        val requestId = UUID.randomUUID().toString()
+        val transferId = UUID.randomUUID().toString()
+        val totalBytes = items.sumOf { it.size }
+        val baseDir = File(store.config.downloadDir).apply { mkdirs() }
+        if (totalBytes > baseDir.usableSpace) {
+            throw IOException("Not enough disk space in ${baseDir.absolutePath}")
+        }
+
+        cancelledIds.remove(transferId)
+        activeProgress = TransferProgress(
+            transferId, "receiving", device.deviceName, "Waiting for phone permission…",
+            0, items.size, 0L, totalBytes, 0.0, "pending_approval"
+        )
+
+        val (sock, input, out) = openAuthenticatedClient(device)
+        var bytesDoneTotal = 0L
+        val startNs = System.nanoTime()
+        var filesOk = 0
+        var activePart: File? = null
+
+        try {
+            sock.use {
+                val tokensArr = JSONArray().apply {
+                    items.forEach { put(it.token) }
+                }
+                FrameCodec.writeFrame(out, JSONObject().apply {
+                    put("type", "PULL_REQ")
+                    put("requestId", requestId)
+                    put("transferId", transferId)
+                    put("tokens", tokensArr)
+                })
+
+                val resp = FrameCodec.readFrame(input).header
+                if (resp.optString("type") == "PULL_DENIED") {
+                    throw IOException(resp.optString("reason", "Download denied on phone"))
+                }
+                if (resp.optString("type") != "PULL_ACCEPT") {
+                    throw ProtocolException("Unexpected response to PULL_REQ")
+                }
+
+                val filesArr = resp.optJSONArray("files") ?: JSONArray()
+                val fileCount = filesArr.length().coerceAtLeast(1)
+
+                for (i in 0 until fileCount) {
+                    val meta = FrameCodec.readFrame(input)
+                    if (meta.header.optString("type") == "TRANSFER_CANCEL") throw IOException("Cancelled by phone")
+                    if (meta.header.optString("type") != "FILE_META") throw ProtocolException("Expected FILE_META")
+
+                    val rawName = meta.header.optString("name", "file")
+                    val rawRel = if (meta.header.has("relPath") && !meta.header.isNull("relPath")) meta.header.optString("relPath") else null
+                    val fileSize = meta.header.optLong("size", 0L)
+                    if (fileSize < 0L) throw ProtocolException("Negative file size")
+
+                    val segments = SecurityUtils.sanitizeRelativeSegments(rawRel, rawName)
+                    val destFile = SecurityUtils.resolveUniqueDestination(baseDir, segments)
+                    val partFile = File(destFile.parentFile, ".${destFile.name}.${UUID.randomUUID().toString().take(8)}.andropc_part")
+                    activePart = partFile
+
+                    val hasher = MessageDigest.getInstance("SHA-256")
+                    var receivedFile = 0L
+                    var expectedSha = ""
+
+                    BufferedOutputStream(FileOutputStream(partFile)).use { fileOut ->
+                        while (true) {
+                            if (cancelledIds.contains(transferId)) {
+                                FrameCodec.writeFrame(out, JSONObject().apply {
+                                    put("type", "TRANSFER_CANCEL"); put("transferId", transferId); put("reason", "Cancelled")
+                                })
+                                throw IOException("Cancelled by PC")
+                            }
+                            val frame = FrameCodec.readFrame(input)
+                            when (frame.header.optString("type")) {
+                                "FILE_CHUNK" -> {
+                                    fileOut.write(frame.payload)
+                                    hasher.update(frame.payload)
+                                    receivedFile += frame.payload.size
+                                    bytesDoneTotal += frame.payload.size
+                                    if (receivedFile > fileSize) throw ProtocolException("Exceeded declared file size")
+                                    val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
+                                    activeProgress = TransferProgress(
+                                        transferId, "receiving", device.deviceName, destFile.name,
+                                        i + 1, fileCount, bytesDoneTotal, totalBytes,
+                                        bytesDoneTotal / elapsedSec, "active"
+                                    )
+                                }
+                                "FILE_END" -> {
+                                    expectedSha = frame.header.optString("sha256", "").lowercase()
+                                    break
+                                }
+                                "TRANSFER_CANCEL" -> throw IOException("Cancelled by phone")
+                                else -> throw ProtocolException("Unexpected frame")
+                            }
+                        }
+                    }
+
+                    val actualSha = hasher.digest().toHexLower()
+                    if (receivedFile != fileSize || actualSha != expectedSha) {
+                        partFile.delete()
+                        activePart = null
+                        FrameCodec.writeFrame(out, JSONObject().apply {
+                            put("type", "FILE_ACK"); put("transferId", transferId); put("index", i); put("ok", false); put("error", "SHA-256 mismatch")
+                        })
+                        throw IOException("SHA-256 verification failed")
+                    }
+
+                    Files.move(partFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    activePart = null
+                    filesOk++
+                    FrameCodec.writeFrame(out, JSONObject().apply {
+                        put("type", "FILE_ACK"); put("transferId", transferId); put("index", i); put("ok", true)
+                    })
+                    store.addHistory(
+                        HistoryEntry(
+                            entryId = "$transferId-$i",
+                            direction = "received",
+                            kind = "file",
+                            peerName = device.deviceName,
+                            title = destFile.name,
+                            detail = "${SecurityUtils.formatBytes(fileSize)} · Pulled & verified",
+                            path = destFile.absolutePath,
+                        )
+                    )
+                }
+
+                val done = FrameCodec.readFrame(input)
+                if (done.header.optString("type") != "TRANSFER_DONE") throw ProtocolException("Expected TRANSFER_DONE")
+                val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
+                appendLog("Downloaded $filesOk file(s) from ${device.deviceName}")
+                val finalProg = TransferProgress(
+                    transferId, "receiving", device.deviceName, "$filesOk file(s) saved",
+                    fileCount, fileCount, totalBytes, totalBytes,
+                    bytesDoneTotal / elapsedSec, "completed"
+                )
+                activeProgress = finalProg
+                onTransferCompletedNotify(finalProg)
+            }
+        } catch (e: Exception) {
+            activePart?.delete()
+            val isCancel = cancelledIds.contains(transferId) || e.message?.contains("Cancelled", true) == true
+            appendLog("Pull failed: ${e.message}")
+            activeProgress = TransferProgress(
+                transferId, "receiving", device.deviceName, "", filesOk, items.size,
+                bytesDoneTotal, totalBytes, 0.0,
+                if (isCancel) "cancelled" else "failed",
+                e.message ?: "Download failed"
+            )
+            throw e
+        } finally {
+            cancelledIds.remove(transferId)
         }
     }
 
