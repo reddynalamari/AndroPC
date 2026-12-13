@@ -148,6 +148,12 @@ private fun acquireInstanceOrForward(dataDir: File, paths: List<File>): Boolean 
 
 fun main(args: Array<String>) {
     val preStore = ConfigStore()
+    Thread.setDefaultUncaughtExceptionHandler { thread, ex ->
+        runCatching {
+            val crash = File(preStore.dataDir, "crash.log")
+            crash.appendText("[${java.util.Date()}] Thread ${thread.name}: ${ex.stackTraceToString()}\n")
+        }
+    }
     val cliFiles = parseCliFiles(args)
     if (!acquireInstanceOrForward(preStore.dataDir, cliFiles)) {
         return
@@ -166,33 +172,45 @@ private fun runApplication(store: ConfigStore, initialCliFiles: List<File>) = ap
             store = store,
             identity = identity,
             onClipboardReceived = { dev, text ->
-                if (store.config.autoCopyClipboard) {
+                SwingUtilities.invokeLater {
+                    if (store.config.autoCopyClipboard) {
+                        runCatching {
+                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
+                        }
+                    }
                     runCatching {
-                        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
+                        trayState.sendNotification(
+                            Notification("Text from ${dev.deviceName}", text.take(120), Notification.Type.Info)
+                        )
                     }
                 }
-                trayState.sendNotification(
-                    Notification("Text from ${dev.deviceName}", text.take(120), Notification.Type.Info)
-                )
             },
             onIncomingOfferNotify = { offer ->
-                trayState.sendNotification(
-                    Notification(
-                        "Incoming from ${offer.peer.deviceName}",
-                        "${offer.fileCount} file(s) · ${SecurityUtils.formatBytes(offer.totalBytes)} (${offer.firstFileName})",
-                        Notification.Type.Info,
-                    )
-                )
-                SwingUtilities.invokeLater { bringToFront?.invoke() }
+                SwingUtilities.invokeLater {
+                    runCatching {
+                        trayState.sendNotification(
+                            Notification(
+                                "Incoming from ${offer.peer.deviceName}",
+                                "${offer.fileCount} file(s) · ${SecurityUtils.formatBytes(offer.totalBytes)} (${offer.firstFileName})",
+                                Notification.Type.Info,
+                            )
+                        )
+                    }
+                    runCatching { bringToFront?.invoke() }
+                }
             },
             onTransferCompletedNotify = { prog ->
-                trayState.sendNotification(
-                    Notification(
-                        "Received from ${prog.peerName}",
-                        prog.currentFile,
-                        Notification.Type.Info,
-                    )
-                )
+                SwingUtilities.invokeLater {
+                    runCatching {
+                        trayState.sendNotification(
+                            Notification(
+                                "Received from ${prog.peerName}",
+                                prog.currentFile,
+                                Notification.Type.Info,
+                            )
+                        )
+                    }
+                }
             },
         )
     }
@@ -318,6 +336,15 @@ private fun runApplication(store: ConfigStore, initialCliFiles: List<File>) = ap
             WindowsIntegration.setDarkTitlebar(window, isThemeDark(cfg.themeMode))
         }
         LaunchedEffect(Unit) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val curExe = ProcessHandle.current().info().command().orElse("")
+                    val legacyAppBin = File(store.dataDir, "app_bin")
+                    if (legacyAppBin.exists() && !curExe.contains("app_bin", ignoreCase = true)) {
+                        legacyAppBin.deleteRecursively()
+                    }
+                }
+            }
             val fw = withContext(Dispatchers.IO) { WindowsIntegration.isFirewallConfigured() }
             state.firewallOk = fw
             engine.appendLog("Firewall rule check: ${if (fw) "OK" else "NOT FOUND"}")

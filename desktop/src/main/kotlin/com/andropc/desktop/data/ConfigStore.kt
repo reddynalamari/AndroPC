@@ -3,10 +3,13 @@ package com.andropc.desktop.data
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.InetAddress
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 val Accents = listOf(
     "Indigo" to 0xFF6C63FFL,
@@ -76,7 +79,7 @@ class ConfigStore(baseDir: File? = null) {
     fun updateConfig(transform: (AppConfig) -> AppConfig) {
         synchronized(lock) {
             val next = transform(config)
-            config = next
+            Snapshot.withMutableSnapshot { config = next }
             saveConfig(next)
         }
     }
@@ -88,7 +91,7 @@ class ConfigStore(baseDir: File? = null) {
     fun upsertDevice(dev: TrustedDevice) {
         synchronized(lock) {
             val updated = devices.filterNot { it.deviceId == dev.deviceId } + dev
-            devices = updated
+            Snapshot.withMutableSnapshot { devices = updated }
             saveDevices(updated)
         }
     }
@@ -96,14 +99,14 @@ class ConfigStore(baseDir: File? = null) {
     fun removeDevice(deviceId: String) {
         synchronized(lock) {
             val updated = devices.filterNot { it.deviceId == deviceId }
-            devices = updated
+            Snapshot.withMutableSnapshot { devices = updated }
             saveDevices(updated)
         }
     }
 
     fun clearDevices() {
         synchronized(lock) {
-            devices = emptyList()
+            Snapshot.withMutableSnapshot { devices = emptyList() }
             saveDevices(emptyList())
         }
     }
@@ -111,14 +114,14 @@ class ConfigStore(baseDir: File? = null) {
     fun addHistory(entry: HistoryEntry) {
         synchronized(lock) {
             val updated = (listOf(entry) + history).take(100)
-            history = updated
+            Snapshot.withMutableSnapshot { history = updated }
             saveHistory(updated)
         }
     }
 
     fun clearHistory() {
         synchronized(lock) {
-            history = emptyList()
+            Snapshot.withMutableSnapshot { history = emptyList() }
             saveHistory(emptyList())
         }
     }
@@ -127,10 +130,13 @@ class ConfigStore(baseDir: File? = null) {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, "${target.name}.tmp")
         tmp.writeText(content, Charsets.UTF_8)
-        tmp.renameTo(target)
-        if (tmp.exists()) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
+        val moved = runCatching {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            true
+        }.getOrDefault(false)
+        if (!moved) {
+            runCatching { target.writeText(content, Charsets.UTF_8) }
+            runCatching { tmp.delete() }
         }
     }
 

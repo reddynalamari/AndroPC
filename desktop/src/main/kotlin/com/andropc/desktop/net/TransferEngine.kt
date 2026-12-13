@@ -3,6 +3,7 @@ package com.andropc.desktop.net
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import com.andropc.desktop.crypto.CryptoIdentity
 import com.andropc.desktop.crypto.DeviceIdentity
 import com.andropc.desktop.data.ConfigStore
@@ -37,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
@@ -113,11 +115,11 @@ class TransferEngine(
         private set
 
     fun dismissProgress() {
-        activeProgress = null
+        Snapshot.withMutableSnapshot { activeProgress = null }
     }
 
     fun dismissClipboardBanner() {
-        latestClipboardBanner = null
+        Snapshot.withMutableSnapshot { latestClipboardBanner = null }
     }
 
     fun respondToOffer(transferId: String, accept: Boolean, alwaysAutoAccept: Boolean = false) {
@@ -133,20 +135,34 @@ class TransferEngine(
     private val rateLimiter = PairingRateLimiter()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val activeSendCancel = AtomicBoolean(false)
+    private val lastProgressEmitMs = AtomicLong(0L)
+    private var lastProgressKey: String = ""
     private val logBuf = ArrayDeque<String>()
+
+    private fun emitProgress(p: TransferProgress, force: Boolean = false) {
+        val key = "${p.transferId}|${p.status}|${p.fileIndex}"
+        val now = System.currentTimeMillis()
+        if (!force && p.status == "active" && key == lastProgressKey && now - lastProgressEmitMs.get() < 100L) {
+            return
+        }
+        lastProgressKey = key
+        lastProgressEmitMs.set(now)
+        Snapshot.withMutableSnapshot { activeProgress = p }
+    }
 
     @Synchronized
     fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         if (logBuf.size >= 250) logBuf.removeFirst()
         logBuf.addLast("$ts  $msg")
-        log = logBuf.toList()
+        val next = logBuf.toList()
+        Snapshot.withMutableSnapshot { log = next }
     }
 
     @Synchronized
     fun clearLog() {
         logBuf.clear()
-        log = emptyList()
+        Snapshot.withMutableSnapshot { log = emptyList() }
     }
 
     fun diagnostics(localIps: List<String>, peerCount: Int, firewallOk: Boolean): String = buildString {
@@ -243,8 +259,15 @@ class TransferEngine(
         }
         appendLog("TLS server listening on 0.0.0.0:$listenPort")
         serverSocket = bound
-        while (running.get()) {
-            val client = runCatching { bound.accept() as SSLSocket }.getOrNull() ?: break
+        while (running.get() && !bound.isClosed) {
+            val client = try {
+                bound.accept() as SSLSocket
+            } catch (e: Exception) {
+                if (!running.get() || bound.isClosed) break
+                appendLog("Accept error: ${e.message}")
+                Thread.sleep(50L)
+                continue
+            }
             Thread({ handleClient(client) }, "andropc-tls-conn").apply { isDaemon = true; start() }
         }
     }
@@ -487,7 +510,7 @@ class TransferEngine(
         FrameCodec.writeFrame(out, JSONObject().apply {
             put("type", "CLIPBOARD_ACK"); put("msgId", msgId); put("ok", true)
         })
-        latestClipboardBanner = dev.deviceName to text
+        Snapshot.withMutableSnapshot { latestClipboardBanner = dev.deviceName to text }
         appendLog("Clipboard snippet received from ${dev.deviceName} (${text.length} chars)")
         onClipboardReceived(dev, text)
     }
@@ -525,18 +548,18 @@ class TransferEngine(
         if (!dev.autoAccept) {
             val deferred = CompletableDeferred<Boolean>()
             val pending = IncomingOffer(transferId, dev, filesArr.length(), totalBytes, firstFileName, deferred)
-            pendingOffers = pendingOffers + pending
-            activeProgress = TransferProgress(transferId, "receiving", dev.deviceName, "Waiting for approval…", 0, filesArr.length(), 0L, totalBytes, 0.0, "pending_approval")
+            Snapshot.withMutableSnapshot { pendingOffers = pendingOffers + pending }
+            emitProgress(TransferProgress(transferId, "receiving", dev.deviceName, "Waiting for approval…", 0, filesArr.length(), 0L, totalBytes, 0.0, "pending_approval"), force = true)
             onIncomingOfferNotify(pending)
             val accepted = runCatching {
                 runBlocking { withTimeout(120_000L) { deferred.await() } }
             }.getOrDefault(false)
-            pendingOffers = pendingOffers.filterNot { it.transferId == transferId }
+            Snapshot.withMutableSnapshot { pendingOffers = pendingOffers.filterNot { it.transferId == transferId } }
             if (!accepted) {
                 FrameCodec.writeFrame(out, JSONObject().apply {
                     put("type", "TRANSFER_DECLINE"); put("transferId", transferId); put("reason", "Declined by user")
                 })
-                activeProgress = TransferProgress(transferId, "receiving", dev.deviceName, "", 0, filesArr.length(), 0L, totalBytes, 0.0, "cancelled", "Declined")
+                emitProgress(TransferProgress(transferId, "receiving", dev.deviceName, "", 0, filesArr.length(), 0L, totalBytes, 0.0, "cancelled", "Declined"), force = true)
                 return
             }
         }
@@ -587,10 +610,12 @@ class TransferEngine(
                                 bytesDoneTotal += frame.payload.size
                                 if (receivedFile > fileSize) throw ProtocolException("Exceeded declared file size")
                                 val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
-                                activeProgress = TransferProgress(
-                                    transferId, "receiving", dev.deviceName, destFile.name,
-                                    i + 1, filesArr.length(), bytesDoneTotal, totalBytes,
-                                    bytesDoneTotal / elapsedSec, "active"
+                                emitProgress(
+                                    TransferProgress(
+                                        transferId, "receiving", dev.deviceName, destFile.name,
+                                        i + 1, filesArr.length(), bytesDoneTotal, totalBytes,
+                                        bytesDoneTotal / elapsedSec, "active"
+                                    )
                                 )
                             }
                             "FILE_END" -> {
@@ -641,14 +666,17 @@ class TransferEngine(
                 filesArr.length(), filesArr.length(), totalBytes, totalBytes,
                 bytesDoneTotal / elapsedSec, "completed"
             )
-            activeProgress = finalProg
+            emitProgress(finalProg, force = true)
             onTransferCompletedNotify(finalProg)
         } catch (e: Exception) {
             activePart?.delete()
             appendLog("Receive failed: ${e.message}")
-            activeProgress = TransferProgress(
-                transferId, "receiving", dev.deviceName, "", filesOk, filesArr.length(),
-                bytesDoneTotal, totalBytes, 0.0, "failed", e.message ?: "Transfer failed"
+            emitProgress(
+                TransferProgress(
+                    transferId, "receiving", dev.deviceName, "", filesOk, filesArr.length(),
+                    bytesDoneTotal, totalBytes, 0.0, "failed", e.message ?: "Transfer failed"
+                ),
+                force = true,
             )
         } finally {
             cancelledIds.remove(transferId)
@@ -837,12 +865,12 @@ class TransferEngine(
         activeSendCancel.set(false)
         val transferId = UUID.randomUUID().toString()
         val totalBytes = items.sumOf { it.size }
-        activeProgress = TransferProgress(transferId, "sending", device.deviceName, "Connecting securely…", 0, items.size, 0L, totalBytes, 0.0, "active")
+        emitProgress(TransferProgress(transferId, "sending", device.deviceName, "Connecting securely…", 0, items.size, 0L, totalBytes, 0.0, "active"), force = true)
 
-        val (sock, input, out) = openAuthenticatedClient(device)
         var bytesSentTotal = 0L
         val startNs = System.nanoTime()
         try {
+            val (sock, input, out) = openAuthenticatedClient(device)
             sock.use {
                 val filesArr = JSONArray()
                 items.forEachIndexed { idx, sf ->
@@ -858,7 +886,7 @@ class TransferEngine(
                     put("transferId", transferId)
                     put("files", filesArr)
                 })
-                activeProgress = TransferProgress(transferId, "sending", device.deviceName, "Waiting for phone to accept…", 0, items.size, 0L, totalBytes, 0.0, "pending_approval")
+                emitProgress(TransferProgress(transferId, "sending", device.deviceName, "Waiting for phone to accept…", 0, items.size, 0L, totalBytes, 0.0, "pending_approval"), force = true)
 
                 val decision = FrameCodec.readFrame(input).header
                 if (decision.optString("type") == "TRANSFER_DECLINE") {
@@ -913,10 +941,12 @@ class TransferEngine(
                             offset += read
                             bytesSentTotal += read
                             val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
-                            activeProgress = TransferProgress(
-                                transferId, "sending", device.deviceName, sf.name,
-                                idx + 1, items.size, bytesSentTotal, totalBytes,
-                                bytesSentTotal / elapsedSec, "active"
+                            emitProgress(
+                                TransferProgress(
+                                    transferId, "sending", device.deviceName, sf.name,
+                                    idx + 1, items.size, bytesSentTotal, totalBytes,
+                                    bytesSentTotal / elapsedSec, "active"
+                                )
                             )
                         }
                     }
@@ -949,19 +979,25 @@ class TransferEngine(
                 })
                 val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
                 appendLog("Sent ${items.size} file(s) to ${device.deviceName}")
-                activeProgress = TransferProgress(
-                    transferId, "sending", device.deviceName, "Sent ${items.size} file(s)",
-                    items.size, items.size, totalBytes, totalBytes,
-                    bytesSentTotal / elapsedSec, "completed"
+                emitProgress(
+                    TransferProgress(
+                        transferId, "sending", device.deviceName, "Sent ${items.size} file(s)",
+                        items.size, items.size, totalBytes, totalBytes,
+                        bytesSentTotal / elapsedSec, "completed"
+                    ),
+                    force = true,
                 )
             }
         } catch (e: Exception) {
             appendLog("Send failed: ${e.message}")
-            activeProgress = TransferProgress(
-                transferId, "sending", device.deviceName, "", 0, items.size,
-                bytesSentTotal, totalBytes, 0.0,
-                if (activeSendCancel.get()) "cancelled" else "failed",
-                e.message ?: "Send failed"
+            emitProgress(
+                TransferProgress(
+                    transferId, "sending", device.deviceName, "", 0, items.size,
+                    bytesSentTotal, totalBytes, 0.0,
+                    if (activeSendCancel.get()) "cancelled" else "failed",
+                    e.message ?: "Send failed"
+                ),
+                force = true,
             )
             throw e
         }
@@ -1027,18 +1063,21 @@ class TransferEngine(
         }
 
         cancelledIds.remove(transferId)
-        activeProgress = TransferProgress(
-            transferId, "receiving", device.deviceName, "Waiting for phone permission…",
-            0, items.size, 0L, totalBytes, 0.0, "pending_approval"
+        emitProgress(
+            TransferProgress(
+                transferId, "receiving", device.deviceName, "Waiting for phone permission…",
+                0, items.size, 0L, totalBytes, 0.0, "pending_approval"
+            ),
+            force = true,
         )
 
-        val (sock, input, out) = openAuthenticatedClient(device)
         var bytesDoneTotal = 0L
         val startNs = System.nanoTime()
         var filesOk = 0
         var activePart: File? = null
 
         try {
+            val (sock, input, out) = openAuthenticatedClient(device)
             sock.use {
                 val tokensArr = JSONArray().apply {
                     items.forEach { put(it.token) }
@@ -1097,10 +1136,12 @@ class TransferEngine(
                                     bytesDoneTotal += frame.payload.size
                                     if (receivedFile > fileSize) throw ProtocolException("Exceeded declared file size")
                                     val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
-                                    activeProgress = TransferProgress(
-                                        transferId, "receiving", device.deviceName, destFile.name,
-                                        i + 1, fileCount, bytesDoneTotal, totalBytes,
-                                        bytesDoneTotal / elapsedSec, "active"
+                                    emitProgress(
+                                        TransferProgress(
+                                            transferId, "receiving", device.deviceName, destFile.name,
+                                            i + 1, fileCount, bytesDoneTotal, totalBytes,
+                                            bytesDoneTotal / elapsedSec, "active"
+                                        )
                                     )
                                 }
                                 "FILE_END" -> {
@@ -1151,18 +1192,21 @@ class TransferEngine(
                     fileCount, fileCount, totalBytes, totalBytes,
                     bytesDoneTotal / elapsedSec, "completed"
                 )
-                activeProgress = finalProg
+                emitProgress(finalProg, force = true)
                 onTransferCompletedNotify(finalProg)
             }
         } catch (e: Exception) {
             activePart?.delete()
             val isCancel = cancelledIds.contains(transferId) || e.message?.contains("Cancelled", true) == true
             appendLog("Pull failed: ${e.message}")
-            activeProgress = TransferProgress(
-                transferId, "receiving", device.deviceName, "", filesOk, items.size,
-                bytesDoneTotal, totalBytes, 0.0,
-                if (isCancel) "cancelled" else "failed",
-                e.message ?: "Download failed"
+            emitProgress(
+                TransferProgress(
+                    transferId, "receiving", device.deviceName, "", filesOk, items.size,
+                    bytesDoneTotal, totalBytes, 0.0,
+                    if (isCancel) "cancelled" else "failed",
+                    e.message ?: "Download failed"
+                ),
+                force = true,
             )
             throw e
         } finally {

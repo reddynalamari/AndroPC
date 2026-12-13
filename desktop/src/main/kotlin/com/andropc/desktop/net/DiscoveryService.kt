@@ -3,6 +3,7 @@ package com.andropc.desktop.net
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import com.andropc.desktop.crypto.DeviceIdentity
 import com.andropc.desktop.data.ConfigStore
 import org.json.JSONObject
@@ -152,28 +153,33 @@ class DiscoveryService(
     }
 
     private fun listenLoop() {
-        runCatching {
-            val sock = MulticastSocket(null)
-            sock.reuseAddress = true
-            sock.bind(InetSocketAddress(ProtocolConstants.DISCOVERY_PORT))
-            sock.soTimeout = 1000
-            runCatching {
-                sock.joinGroup(InetAddress.getByName(ProtocolConstants.DISCOVERY_MULTICAST))
-            }
-            val buf = ByteArray(4096)
-            sock.use { s ->
-                while (running.get()) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    try {
-                        s.receive(pkt)
-                        val raw = String(pkt.data, pkt.offset, pkt.length, StandardCharsets.UTF_8)
-                        val senderIp = pkt.address?.hostAddress ?: continue
-                        handlePacket(raw, senderIp)
-                        pruneStale()
-                    } catch (_: SocketTimeoutException) {
-                        pruneStale()
+        while (running.get()) {
+            val res = runCatching {
+                val sock = MulticastSocket(null)
+                sock.reuseAddress = true
+                sock.bind(InetSocketAddress(ProtocolConstants.DISCOVERY_PORT))
+                sock.soTimeout = 1000
+                runCatching {
+                    sock.joinGroup(InetAddress.getByName(ProtocolConstants.DISCOVERY_MULTICAST))
+                }
+                val buf = ByteArray(4096)
+                sock.use { s ->
+                    while (running.get()) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            s.receive(pkt)
+                            val raw = String(pkt.data, pkt.offset, pkt.length, StandardCharsets.UTF_8)
+                            val senderIp = pkt.address?.hostAddress ?: continue
+                            handlePacket(raw, senderIp)
+                            pruneStale()
+                        } catch (_: SocketTimeoutException) {
+                            pruneStale()
+                        }
                     }
                 }
+            }
+            if (res.isFailure && running.get()) {
+                runCatching { Thread.sleep(2000L) }
             }
         }
     }
@@ -228,7 +234,7 @@ class DiscoveryService(
         if (next.map { Triple(it.deviceId, it.ip, it.pairingOpen) } !=
             peers.map { Triple(it.deviceId, it.ip, it.pairingOpen) }
         ) {
-            peers = next
+            Snapshot.withMutableSnapshot { peers = next }
         }
     }
 }

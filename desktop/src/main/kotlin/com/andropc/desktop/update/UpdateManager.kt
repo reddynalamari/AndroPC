@@ -68,7 +68,7 @@ class UpdateManager {
             val file = withContext(Dispatchers.IO) { downloadAndVerify(release) }
             statusText = "Verified SHA-256. Launching installer…"
             withContext(Dispatchers.IO) {
-                ProcessBuilder(file.absolutePath, "--update").start()
+                ProcessBuilder(file.absolutePath).start()
             }
             onReadyToExit()
         } catch (e: Exception) {

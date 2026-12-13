@@ -42,14 +42,16 @@ compose.desktop {
     application {
         mainClass = "com.andropc.desktop.MainKt"
         nativeDistributions {
-            targetFormats(TargetFormat.AppImage)
+            targetFormats(TargetFormat.Exe, TargetFormat.AppImage)
+            outputBaseDir.set(project.layout.buildDirectory.dir("installer"))
             packageName = "AndroPC"
             val rawVer = providers.gradleProperty("appVersion").getOrElse("0.1.0")
             val parts = rawVer.split('.').map { it.toIntOrNull() ?: 0 }
-            // jpackage app-image / Windows PE version accepts 1+.x.y cleanly even when release tag is 0.0.x
-            packageVersion = if ((parts.getOrElse(0) { 0 }) < 1) {
-                "1.${parts.getOrElse(1) { 0 }}.${parts.getOrElse(2) { 3 }}"
-            } else rawVer
+            val major = parts.getOrElse(0) { 0 }
+            val minor = parts.getOrElse(1) { 0 }
+            val patch = parts.getOrElse(2) { 0 }
+            // Windows MSI requires major >= 1; shift major by +1 so 0.x.y -> 1.x.y and 1.0.0 -> 2.0.0 stay monotonic.
+            packageVersion = "${major + 1}.$minor.$patch"
             description = "AndroPC - Encrypted Wi-Fi File Transfer"
             vendor = "Shashidhar Reddy"
             copyright = "Copyright 2026 Shashidhar Reddy (Apache 2.0)"
@@ -58,8 +60,10 @@ compose.desktop {
 
             windows {
                 iconFile.set(project.file("src/main/resources/icon.ico"))
+                menu = true
                 menuGroup = "AndroPC"
                 shortcut = true
+                dirChooser = true
                 perUserInstall = true
                 upgradeUuid = "8d3e4f91-7c28-4c4b-9e6a-1f2a3b4c5d6e"
             }

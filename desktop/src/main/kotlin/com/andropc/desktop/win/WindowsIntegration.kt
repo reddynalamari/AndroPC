@@ -107,8 +107,15 @@ object WindowsIntegration {
         if (cur != null && cur.isFile && cur.name.equals("AndroPC.exe", ignoreCase = true)) {
             return cur
         }
-        val installed = File(System.getenv("LOCALAPPDATA") ?: "", "AndroPC\\app_bin\\AndroPC.exe")
-        return if (installed.isFile) installed else null
+        val localApp = System.getenv("LOCALAPPDATA") ?: ""
+        val progFiles = System.getenv("ProgramFiles") ?: "C:\\Program Files"
+        val candidates = listOf(
+            File(localApp, "Programs\\AndroPC\\AndroPC.exe"),
+            File(localApp, "AndroPC\\AndroPC.exe"),
+            File(progFiles, "AndroPC\\AndroPC.exe"),
+            File(localApp, "AndroPC\\app_bin\\AndroPC.exe"),
+        )
+        return candidates.firstOrNull { it.isFile }
     }
 
     fun isExplorerMenuRegistered(): Boolean {

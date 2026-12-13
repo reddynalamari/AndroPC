@@ -144,10 +144,12 @@ jobs:
         working-directory: desktop
         env:
           REL_VERSION: ${{ needs.version.outputs.version }}
-          EXE_NAME: AndroPC-v${{ needs.version.outputs.version }}-win64.exe
         run: |
-          .\gradlew.bat test createDistributable --stacktrace "-PappVersion=${{ needs.version.outputs.version }}"
-          python scripts/package_win_exe.py
+          .\gradlew.bat test packageExe --stacktrace "-PappVersion=${{ needs.version.outputs.version }}"
+          New-Item -ItemType Directory -Force build/exe_out | Out-Null
+          $built = Get-ChildItem "build/installer/main/exe/*.exe" | Select-Object -First 1
+          if (-not $built) { throw "Missing packaged EXE" }
+          Copy-Item $built.FullName "build/exe_out/AndroPC-v${{ needs.version.outputs.version }}-win64.exe"
 
       - uses: actions/upload-artifact@v4
         with:
